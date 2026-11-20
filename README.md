@@ -105,6 +105,14 @@ With *Switch automatically* on, a 429 reporting exhausted account or model quota
 
 Switchy then sits in the request path and renews captured logins itself, using Claude Code's own client id against Anthropic's token endpoint. Whether that fits Anthropic's terms for subscription logins is yours to weigh before turning the proxy on for Claude.
 
+Each Claude login has one renewer at a time. A refresh token is single-use, and when two holders post the same one together both can lose the login.
+
+- **A login no Claude Code install holds** is renewed by the proxy five minutes before its access token runs out.
+- **A login one install holds** (the account Claude Code on Windows was switched to or captured from, the one WSL is signed in to, or any install whose saved login carries the same refresh token) is renewed by that install, five minutes before its access token runs out. The proxy goes on presenting the old access token until then and takes the renewal from the live store or WSL. It renews such a login itself only once the access token has run out with no renewal, or after a 401 that no renewal answers within five seconds.
+- **A login both installs hold**, Windows and WSL, would be renewed by each of them in the same five minutes. Switchy renews it between ten and five minutes before it runs out, ahead of both, and writes the renewal to both; the credential reconciler starts that renewal, so it does not wait for a request. If it fails, Switchy stays out of the installs' own window.
+
+Every renewal Switchy makes is written to each install whose saved login carried the refresh token it spent. Keep-warm, usage badges and requests all renew through the same rules, one card at a time.
+
 ### Keeping pooled accounts warm
 
 A subscription's session window — Anthropic's five hours, ChatGPT's equivalent — opens on a real request and resets a fixed time later. An account nobody has used has no window running, so when rotation moves onto it the window starts from cold, and that account is the one holding the session with its reset furthest away.
@@ -167,7 +175,7 @@ Once it reads `done`, check it landed: for Codex, `get_codex_account_identity {"
 
 #### Diagnosing a sign-out
 
-`get_request_logs` (or `~/.switchy/logs/switchy.log`) shows the card's refused renewals with the server's own text. `token_revoked` or `refresh_token_invalidated` right after a password reset or "log out of all devices" is expected. "Refresh token has already been used" means another holder of the same login renewed it and the result was lost, usually a login copied to a second install or machine. Either way the login only comes back through a new sign-in; retrying renewals does not restore it.
+`get_request_logs` (or `~/.switchy/logs/switchy.log`) shows the card's refused renewals with the server's own text. `token_revoked` or `refresh_token_invalidated` right after a password reset or "log out of all devices" is expected. "Refresh token has already been used" means another holder of the same login renewed it and the result was lost, usually a login copied to a second install or machine. Either way the login only comes back through a new sign-in; retrying renewals does not restore it. For Claude, "Refresh token not found or invalid" is a token already spent or revoked, and Claude Code shows "Login expired · Please run /login". A login past its own lifetime reads "Refresh token expired", and Claude Code then says "Login reached its time limit". Claude Code's own renewals show in the log as `[connect_tunnel] platform.claude.com:443` while Claude is routed through the proxy; with a WSL mirror configured, a successful one is followed by `[credential_mirror] synced live -> mirror (fresher, …)`.
 
 ## Other tools in the app
 
@@ -241,11 +249,13 @@ Two deadlines govern how long a captured account stays usable. The access token 
 
 Claude Code and Codex both rotate the refresh token on every renewal, and the server accepts each one only once. Two installs holding the same login — most commonly Windows and WSL — will therefore race, and the one that renews second is rejected and left signed out.
 
-Switchy reconciles the two sides in the background, moving the surviving login to whichever side lost, so this heals on its own. It needs the mirror directory configured and reachable (one per tool, under Settings → Advanced → Configuration Directory); while WSL is shut down, a rotation that happens on the Windows side cannot be propagated until it comes back. For Codex, an install that is on an API key rather than a ChatGPT login is left alone.
+Switchy reconciles the two sides in the background, moving the surviving login to whichever side lost, so this heals on its own. For a Claude login a card has captured, Switchy also keeps the two from racing: it renews the login ahead of both installs (see *A login both installs hold* above). A Claude login no card has captured is renewed by each install on its own, and the two can still race. The reconciler needs the mirror directory configured and reachable (one per tool, under Settings → Advanced → Configuration Directory); while WSL is shut down, a rotation that happens on the Windows side cannot be propagated until it comes back. For Codex, an install that is on an API key rather than a ChatGPT login is left alone.
 
 Windows reaches a WSL distro under two names, `\\wsl$\` and `\\wsl.localhost\`, and one can stop answering while the other still works. When the configured one does not answer, Switchy uses the other.
 
-The proxy is a third holder of each captured Claude login, and WSL can be signed in to any captured account, not only the one in use: a switch made while WSL was out of reach leaves it on the earlier account. Before renewing an account's login, the proxy takes a newer login of that account from WSL when WSL has renewed it; a login the proxy renews is written to WSL when WSL is signed in to that account. An account whose renewal was refused comes back by itself once WSL holds a newer login of it.
+The proxy is a third holder of each captured Claude login, and WSL can be signed in to any captured account, not only the one in use: a switch made while WSL was out of reach leaves it on the earlier account. Before renewing an account's login, the proxy takes a newer login of that account from WSL when WSL has renewed it; a login the proxy renews is written to WSL when WSL is signed in to that account. A switch, before it overwrites WSL's login, files a newer login WSL holds with the card of the account WSL is signed in to. An account whose renewal was refused comes back by itself once WSL holds a newer login of it.
+
+When Anthropic refuses Claude Code's renewal, Claude Code clears its saved login. Switchy copies the other install's login into the cleared one only when it is a different login of the same account: an install signed in to another account is not given it. The same refresh token the cleared install last held, or one Anthropic refused the proxy, is spent everywhere, so it is not put back. Each install then asks for one sign-in instead of every session renewing a dead token again.
 
 ### What a Gemini or Kimi card can show
 
