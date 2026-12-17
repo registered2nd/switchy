@@ -98,7 +98,7 @@ fn store_last_warmed(db: &Database, state: &HashMap<String, i64>) {
 }
 
 /// The pooled accounts of one app, in queue order where there is one.
-fn pooled_providers(db: &Database, app: &AppType) -> Vec<Provider> {
+pub(crate) fn pooled_providers(db: &Database, app: &AppType) -> Vec<Provider> {
     let app_type = app.as_str();
     let Ok(all) = db.get_all_providers(app_type) else {
         return Vec::new();

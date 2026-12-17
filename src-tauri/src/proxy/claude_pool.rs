@@ -36,6 +36,25 @@ use crate::services::claude_account::{self, paths, store};
 use crate::services::credential_mirror::credential_health;
 
 pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+
+/// Where a captured login's requests go.
+#[cfg(not(test))]
+pub fn api_base_url() -> String {
+    ANTHROPIC_BASE_URL.to_string()
+}
+
+/// Tests can send a captured login's requests to a local endpoint.
+#[cfg(test)]
+pub(crate) static TEST_API_BASE_URL: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(test)]
+pub fn api_base_url() -> String {
+    TEST_API_BASE_URL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| ANTHROPIC_BASE_URL.to_string())
+}
 /// Asked, before a Claude login is used, where this machine is seen from.
 pub const EXIT_TRACE_URL: &str = "https://api.anthropic.com/cdn-cgi/trace";
 /// The beta Claude Code sends when it authenticates with its subscription.
@@ -267,6 +286,15 @@ fn renewed_recently(provider_id: &str) -> bool {
 /// Whether Anthropic has refused `provider`'s captured refresh token, so the
 /// account stays unusable until it is signed in and captured again.
 pub fn needs_sign_in(provider: &Provider) -> bool {
+    // Nothing refused for this card: its login need not be read.
+    let refused_any = REFRESH_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&provider.id)
+        .is_some_and(|s| s.dead_refresh_token.is_some());
+    if !refused_any {
+        return false;
+    }
     let Some(current) =
         read_stored(&provider.id).map(|stored| adopt_newer_live_login(provider, stored))
     else {
@@ -278,6 +306,57 @@ pub fn needs_sign_in(provider: &Provider) -> bool {
     // WSL may have renewed the account since; its login replaces the refused one.
     let (current, _) = adopt_newer_mirror_login(provider, current);
     refresh_token_refused(provider, &current)
+}
+
+/// When Anthropic stops renewing `login` (unix ms): `refreshTokenExpiresAt`,
+/// set from the token endpoint's `refresh_token_expires_in` at sign-in. A
+/// renewal keeps it or brings it forward, never later.
+fn refresh_deadline_of(login: &Value) -> Option<i64> {
+    login
+        .get("claudeAiOauth")?
+        .get("refreshTokenExpiresAt")?
+        .as_i64()
+        .filter(|ms| *ms > 0)
+}
+
+/// When `provider`'s stored login stops being renewed (unix ms), if known,
+/// with the refresh token it holds now.
+pub(crate) fn refresh_deadline(provider: &Provider) -> Option<(i64, String)> {
+    let stored = read_stored(&provider.id)?;
+    Some((refresh_deadline_of(&stored)?, refresh_token(&stored)?))
+}
+
+/// Whether `provider`'s login is past its deadline. A newer sign-in of the
+/// account that Windows' or WSL's Claude Code holds replaces it first.
+fn login_expired(provider: &Provider, now_ms: i64) -> bool {
+    let Some(stored) = read_stored(&provider.id) else {
+        return false;
+    };
+    if refresh_deadline_of(&stored).is_none_or(|deadline| deadline > now_ms) {
+        return false;
+    }
+    let current = adopt_newer_live_login(provider, stored);
+    let (current, _) = adopt_newer_mirror_login(provider, current);
+    refresh_deadline_of(&current).is_some_and(|deadline| deadline <= now_ms)
+}
+
+/// Whether `provider` is a captured Claude login that cannot be renewed until
+/// it is signed in again: Anthropic refused its refresh token, or the token is
+/// past its deadline. The pool passes such a card over, as it does one at its
+/// usage limit, until a new sign-in is stored with it.
+pub fn login_lapsed(provider: &Provider) -> bool {
+    is_oauth_provider(provider)
+        && (needs_sign_in(provider)
+            || login_expired(provider, chrono::Utc::now().timestamp_millis()))
+}
+
+/// Why the pool passed `provider` over, for the switch history.
+pub fn lapse_reason(provider: &Provider) -> String {
+    if needs_sign_in(provider) {
+        "Anthropic refused its login; it needs a new sign-in".to_string()
+    } else {
+        "Its login expired; it needs a new sign-in".to_string()
+    }
 }
 
 /// Forgets that `provider_id`'s refresh token was refused, once a new sign-in
@@ -608,17 +687,23 @@ async fn refresh_login(provider: &Provider, root: &Value) -> Result<Value, Proxy
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
+        let answer = body.chars().take(200).collect::<String>();
         if matches!(status.as_u16(), 400 | 401 | 403) {
-            let mut state = REFRESH_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            state
+            REFRESH_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .entry(provider.id.clone())
                 .or_default()
-                .dead_refresh_token = Some(refresh_token);
+                .dead_refresh_token = Some(refresh_token.clone());
+            super::login_watch::claude_login_refused(
+                provider,
+                &refresh_token,
+                &format!("Anthropic refused its login ({status}): {answer}"),
+            );
         }
         let message = format!(
-            "Claude token refresh for {} was refused ({status}): {}",
-            provider.name,
-            body.chars().take(200).collect::<String>()
+            "Claude token refresh for {} was refused ({status}): {answer}",
+            provider.name
         );
         return Err(refresh_refusal(status.as_u16(), message));
     }
@@ -656,7 +741,7 @@ fn token_endpoint() -> String {
 /// Tests renew against a local endpoint, or one that refuses connections, and
 /// never against Anthropic's.
 #[cfg(test)]
-static TEST_TOKEN_ENDPOINT: Mutex<Option<String>> = Mutex::new(None);
+pub(crate) static TEST_TOKEN_ENDPOINT: Mutex<Option<String>> = Mutex::new(None);
 
 #[cfg(test)]
 fn token_endpoint() -> String {
@@ -669,7 +754,9 @@ fn token_endpoint() -> String {
 
 /// The stored login with the token endpoint's reply folded in. A refresh
 /// token comes back only when it was rotated; otherwise the old one stands.
-/// `expires_in` is seconds; the stored `expiresAt` is milliseconds.
+/// `expires_in` is seconds; the stored `expiresAt` is milliseconds. A
+/// `refresh_token_expires_in` brings the login's deadline forward when it ends
+/// sooner, as Claude Code's own renewal does; it never moves it later.
 fn apply_refresh_response(root: &Value, data: &Value, now_ms: i64) -> Option<Value> {
     let access = data
         .get("access_token")
@@ -697,6 +784,21 @@ fn apply_refresh_response(root: &Value, data: &Value, now_ms: i64) -> Option<Val
         })
         .unwrap_or(now_ms + 3600 * 1000);
     oauth.insert("expiresAt".to_string(), json!(expires_at));
+    let deadline = oauth
+        .get("refreshTokenExpiresAt")
+        .and_then(Value::as_i64)
+        .filter(|ms| *ms > 0);
+    let reply_deadline = data
+        .get("refresh_token_expires_in")
+        .and_then(Value::as_i64)
+        .filter(|s| *s > 0)
+        .map(|s| now_ms + s * 1000);
+    if let (Some(deadline), Some(reply_deadline)) = (deadline, reply_deadline) {
+        oauth.insert(
+            "refreshTokenExpiresAt".to_string(),
+            json!(deadline.min(reply_deadline)),
+        );
+    }
     Some(result)
 }
 
@@ -959,7 +1061,7 @@ pub fn record_quota(provider_id: &str, model: Option<&str>, headers: &http::Head
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::provider::{CapturedClaudeAccountMeta, ProviderMeta};
 
@@ -1686,5 +1788,190 @@ mod tests {
 
         let stored = read_stored(&provider.id).expect("stored");
         assert_eq!(refresh_token(&stored).as_deref(), Some("r-new"));
+    }
+
+    // ── A login that needs a new sign-in ────────────────────────────────────
+
+    fn with_deadline(mut login: Value, deadline_ms: i64) -> Value {
+        login["claudeAiOauth"]["refreshTokenExpiresAt"] = json!(deadline_ms);
+        login
+    }
+
+    #[test]
+    fn a_refresh_reply_brings_the_deadline_forward_and_never_later() {
+        let stored = with_deadline(root("old", "RRR", 1), 1_000_000 + 10_000_000);
+        let sooner = apply_refresh_response(
+            &stored,
+            &json!({ "access_token": "new", "expires_in": 3600, "refresh_token_expires_in": 5_000 }),
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            sooner["claudeAiOauth"]["refreshTokenExpiresAt"],
+            1_000_000 + 5_000_000
+        );
+        let later = apply_refresh_response(
+            &stored,
+            &json!({ "access_token": "new", "expires_in": 3600, "refresh_token_expires_in": 50_000 }),
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            later["claudeAiOauth"]["refreshTokenExpiresAt"],
+            1_000_000 + 10_000_000
+        );
+        // A login with no deadline is given none, as Claude Code does.
+        let none = apply_refresh_response(
+            &root("old", "RRR", 1),
+            &json!({ "access_token": "new", "refresh_token_expires_in": 5_000 }),
+            1_000_000,
+        )
+        .unwrap();
+        assert!(none["claudeAiOauth"].get("refreshTokenExpiresAt").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_card_within_its_deadline_and_never_refused_has_not_lapsed() {
+        let _home = WslHome::new();
+        let provider = official_with_id("lapse-none", "u-1");
+        store_login(
+            &provider,
+            &with_deadline(
+                root("a", "r-fine", now_ms() + 3_600_000),
+                now_ms() + 86_400_000,
+            ),
+        );
+        assert!(!login_lapsed(&provider));
+        assert_eq!(
+            refresh_deadline(&provider)
+                .map(|(_, token)| token)
+                .as_deref(),
+            Some("r-fine")
+        );
+        store_login(&provider, &root("a", "r-no-deadline", now_ms() + 3_600_000));
+        assert!(!login_lapsed(&provider));
+        assert!(refresh_deadline(&provider).is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_refused_card_has_lapsed_until_a_new_login_is_stored() {
+        let _home = WslHome::new();
+        let provider = official_with_id("lapse-refused", "u-1");
+        store_login(
+            &provider,
+            &with_deadline(
+                root("a", "r-refused", now_ms() + 3_600_000),
+                now_ms() + 86_400_000,
+            ),
+        );
+        refuse(&provider, "r-refused");
+        assert!(login_lapsed(&provider));
+        assert!(lapse_reason(&provider).starts_with("Anthropic refused its login"));
+
+        store_login(
+            &provider,
+            &with_deadline(
+                root("a2", "r-signed-in", now_ms() + 3_600_000),
+                now_ms() + 86_400_000,
+            ),
+        );
+        assert!(!login_lapsed(&provider));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_card_past_its_deadline_has_lapsed_until_claude_code_holds_a_new_sign_in() {
+        let _home = WslHome::new();
+        let provider = official_with_id("lapse-expired", "u-1");
+        store_login(
+            &provider,
+            &with_deadline(
+                root("a-old", "r-old", now_ms() + 3_600_000),
+                now_ms() - 1_000,
+            ),
+        );
+        assert!(login_lapsed(&provider));
+        assert!(lapse_reason(&provider).starts_with("Its login expired"));
+
+        // `claude /login` on Windows signed the account in again.
+        sign_live_in(
+            &provider,
+            &with_deadline(
+                root("a-new", "r-new", now_ms() + 8 * 3_600_000),
+                now_ms() + 86_400_000,
+            ),
+        );
+        assert!(!login_lapsed(&provider));
+        let stored = read_stored(&provider.id).expect("stored");
+        assert_eq!(refresh_token(&stored).as_deref(), Some("r-new"));
+    }
+
+    #[test]
+    fn a_card_without_a_captured_login_never_counts_as_lapsed() {
+        let mut relay = official_with_id("lapse-relay", "u-1");
+        relay.category = Some("third_party".into());
+        refuse(&relay, "r-relay");
+        assert!(!login_lapsed(&relay));
+    }
+
+    /// A token endpoint on 127.0.0.1 that refuses every renewal the way
+    /// Anthropic refuses a login past its lifetime.
+    pub(crate) async fn refusing_token_endpoint() -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "http://{}/v1/oauth/token",
+            listener.local_addr().expect("addr")
+        );
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let counter = refusals.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request_complete(&request) {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error": "invalid_grant", "error_description": "Refresh token expired"}"#;
+                    let reply = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (url, refusals)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_login_anthropic_refuses_lapses_the_card_and_is_not_posted_again() {
+        let _home = WslHome::new();
+        let (url, refusals) = refusing_token_endpoint().await;
+        *TEST_TOKEN_ENDPOINT.lock().unwrap() = Some(url);
+        let provider = official_with_id("lapse-endpoint", "u-1");
+        store_login(&provider, &root("a-old", "r-expired", now_ms() + 60_000));
+
+        let first = access_token_for(&provider, false).await;
+        let again = access_token_for(&provider, false).await;
+        *TEST_TOKEN_ENDPOINT.lock().unwrap() = None;
+
+        assert!(
+            matches!(first, Err(ProxyError::AuthError(ref m)) if m.contains("Refresh token expired"))
+        );
+        assert!(matches!(again, Err(ProxyError::AuthError(_))));
+        assert_eq!(refusals.load(Ordering::SeqCst), 1);
+        assert!(login_lapsed(&provider));
     }
 }

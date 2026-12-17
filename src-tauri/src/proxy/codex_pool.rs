@@ -735,19 +735,25 @@ async fn refresh_login(db: &Arc<Database>, provider: &mut Provider) -> Result<()
         let body = response.text().await.unwrap_or_default();
         // Only a rejection of the token itself retires it; a 5xx or a network
         // failure says nothing about whether the token is still good.
+        let answer = body.chars().take(200).collect::<String>();
         if matches!(status.as_u16(), 400 | 401 | 403) {
             REFRESH_STATE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(provider.id.clone())
                 .or_default()
-                .dead_refresh_token = Some(refresh_token);
+                .dead_refresh_token = Some(refresh_token.clone());
             sign_codex_out_for(provider);
+            super::login_watch::login_refused(
+                "codex",
+                provider,
+                &refresh_token,
+                &format!("OpenAI refused its login ({status}): {answer}"),
+            );
         }
         let message = format!(
-            "Codex token refresh for {} was refused ({status}): {}",
-            provider.name,
-            body.chars().take(200).collect::<String>()
+            "Codex token refresh for {} was refused ({status}): {answer}",
+            provider.name
         );
         return Err(super::claude_pool::refresh_refusal(status.as_u16(), message));
     }
@@ -939,6 +945,60 @@ pub fn parse_quota_headers(headers: &http::HeaderMap) -> Vec<QuotaWindow> {
 /// needed to tell which windows apply.
 pub fn record_quota(provider_id: &str, headers: &http::HeaderMap) {
     let windows = parse_quota_headers(headers);
+    if windows.is_empty() {
+        return;
+    }
+    account_pool::record_windows(provider_id, None, windows);
+}
+
+/// The account-wide windows a `codex.rate_limits` event reports. Over the
+/// WebSocket the backend sends one at the start of a turn, where an HTTP
+/// answer carries the `x-codex-*` headers: `rate_limits.primary` and `.secondary`,
+/// each `used_percent`, `window_minutes` and `reset_at` (unix seconds), as
+/// Codex reads them. An event for a limit other than the account's own
+/// (`metered_limit_name` other than `codex`) gives nothing, since its window
+/// is not named as the headers name it.
+pub fn parse_rate_limit_event(text: &str) -> Vec<QuotaWindow> {
+    let Ok(event) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    if event.get("type").and_then(Value::as_str) != Some("codex.rate_limits") {
+        return Vec::new();
+    }
+    let limit = ["metered_limit_name", "limit_name"]
+        .into_iter()
+        .find_map(|key| event.get(key).and_then(Value::as_str))
+        .map(|name| name.trim().to_ascii_lowercase().replace('_', "-"))
+        .filter(|name| !name.is_empty());
+    if limit.as_deref().is_some_and(|name| name != "codex") {
+        return Vec::new();
+    }
+    let Some(rate_limits) = event.get("rate_limits") else {
+        return Vec::new();
+    };
+    let mut windows: Vec<QuotaWindow> = ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|position| {
+            let window = rate_limits.get(position)?;
+            Some(QuotaWindow {
+                limit_name: None,
+                window_minutes: window.get("window_minutes")?.as_i64().filter(|m| *m > 0)?,
+                used_percent: window.get("used_percent")?.as_f64()?,
+                reset_at: window
+                    .get("reset_at")
+                    .and_then(Value::as_i64)
+                    .filter(|r| *r > 0),
+            })
+        })
+        .collect();
+    windows.sort_by_key(|w| w.window_minutes);
+    windows
+}
+
+/// Records the quota a `codex.rate_limits` event on the WebSocket carried for
+/// the account serving it.
+pub fn record_rate_limit_event(provider_id: &str, text: &str) {
+    let windows = parse_rate_limit_event(text);
     if windows.is_empty() {
         return;
     }
@@ -1591,6 +1651,77 @@ mod tests {
             Some("GPT-5.3-Codex-Spark")
         );
         assert_eq!(windows[1].window_minutes, 300);
+    }
+
+    #[test]
+    fn a_websocket_turns_rate_limits_event_is_read() {
+        // The fields Codex reads from the event, here a fresh week after a
+        // banked reset.
+        let event = json!({
+            "type": "codex.rate_limits",
+            "plan_type": "pro",
+            "rate_limits": {
+                "primary": { "used_percent": 0.0, "window_minutes": 10080, "reset_at": 1_797_331_147 },
+                "secondary": null
+            },
+            "credits": { "has_credits": false, "unlimited": false, "balance": "0" },
+            "metered_limit_name": "codex",
+            "limit_name": null
+        });
+        assert_eq!(
+            parse_rate_limit_event(&event.to_string()),
+            vec![QuotaWindow {
+                limit_name: None,
+                window_minutes: 10080,
+                used_percent: 0.0,
+                reset_at: Some(1_797_331_147),
+            }]
+        );
+        let mut both = event.clone();
+        both["rate_limits"]["secondary"] =
+            json!({ "used_percent": 4, "window_minutes": 300, "reset_at": 1_796_900_000 });
+        both["metered_limit_name"] = Value::Null;
+        let windows = parse_rate_limit_event(&both.to_string());
+        assert_eq!(
+            windows
+                .iter()
+                .map(|w| (w.window_minutes, w.used_percent))
+                .collect::<Vec<_>>(),
+            [(300, 4.0), (10080, 0.0)]
+        );
+        // Another limit's event, or another event, gives nothing.
+        let mut other = event.clone();
+        other["metered_limit_name"] = json!("codex_other");
+        assert!(parse_rate_limit_event(&other.to_string()).is_empty());
+        assert!(parse_rate_limit_event(r#"{"type":"response.created"}"#).is_empty());
+        assert!(parse_rate_limit_event("not json").is_empty());
+    }
+
+    #[test]
+    fn a_fresh_week_a_turn_reports_brings_the_account_back_below_its_limit() {
+        let now = chrono::Utc::now().timestamp();
+        let id = "codex-ws-fresh-week";
+        account_pool::record_windows(
+            id,
+            None,
+            vec![QuotaWindow {
+                limit_name: None,
+                window_minutes: 10080,
+                used_percent: 100.0,
+                reset_at: Some(now + 2 * 86_400),
+            }],
+        );
+        account_pool::record_limited_until(id, now + 2 * 86_400);
+        assert!(account_pool::is_spent(id, None, 99, now));
+        let event = json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {
+                "primary": { "used_percent": 0.0, "window_minutes": 10080, "reset_at": now + 7 * 86_400 }
+            },
+            "metered_limit_name": "codex"
+        });
+        record_rate_limit_event(id, &event.to_string());
+        assert!(!account_pool::is_spent(id, None, 99, now));
     }
 
     const CAPACITY: &str = r#"{"type":"error","status":429,"headers":{"Retry-After":"486"},"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}"#;

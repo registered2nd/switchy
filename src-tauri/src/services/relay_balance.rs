@@ -318,7 +318,17 @@ pub async fn card_balance(
         .db
         .get_provider_by_id(id, app.as_str())?
         .ok_or_else(|| AppError::Message(format!("Provider {id} not found")))?;
-    let Some((url, key)) = relay_endpoint(&app, &provider) else {
+    provider_balance(&app, &provider).await
+}
+
+/// `provider`'s relay balance, read with its key on the card's own route;
+/// `None` for a card that is no relay, or whose relay has none of the balance
+/// calls.
+pub async fn provider_balance(
+    app: &AppType,
+    provider: &Provider,
+) -> Result<Option<RelayBalance>, AppError> {
+    let Some((url, key)) = relay_endpoint(app, provider) else {
         return Ok(None);
     };
     let meta = provider.meta.as_ref();

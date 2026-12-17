@@ -79,8 +79,16 @@ pub async fn handle_messages(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
-    let mut ctx =
-        RequestContext::new(&state, &body, &headers, AppType::Claude, "Claude", "claude").await?;
+    let mut ctx = RequestContext::new(
+        &state,
+        &body,
+        &headers,
+        &extensions,
+        AppType::Claude,
+        "Claude",
+        "claude",
+    )
+    .await?;
 
     let endpoint = uri
         .path_and_query()
@@ -334,8 +342,16 @@ pub async fn handle_chat_completions(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
-    let mut ctx =
-        RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex").await?;
+    let mut ctx = RequestContext::new(
+        &state,
+        &body,
+        &headers,
+        &extensions,
+        AppType::Codex,
+        "Codex",
+        "codex",
+    )
+    .await?;
     let endpoint = endpoint_with_query(&uri, "/chat/completions");
 
     let is_stream = body
@@ -389,8 +405,16 @@ pub async fn handle_responses(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
-    let mut ctx =
-        RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex").await?;
+    let mut ctx = RequestContext::new(
+        &state,
+        &body,
+        &headers,
+        &extensions,
+        AppType::Codex,
+        "Codex",
+        "codex",
+    )
+    .await?;
     let endpoint = endpoint_with_query(&uri, "/responses");
 
     let is_stream = body
@@ -444,8 +468,16 @@ pub async fn handle_responses_compact(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
-    let mut ctx =
-        RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex").await?;
+    let mut ctx = RequestContext::new(
+        &state,
+        &body,
+        &headers,
+        &extensions,
+        AppType::Codex,
+        "Codex",
+        "codex",
+    )
+    .await?;
     let endpoint = endpoint_with_query(&uri, "/responses/compact");
 
     let is_stream = body
@@ -621,12 +653,26 @@ pub async fn handle_claude_passthrough(
         return Ok((StatusCode::NOT_FOUND, "Not Found").into_response());
     }
 
-    let providers = state
-        .provider_router
-        .select_providers("claude", None)
-        .await
-        .map_err(|e| ProxyError::Internal(e.to_string()))?;
-    let Some(provider) = providers.into_iter().next() else {
+    // A card's address, or a card's key, is served by that card alone.
+    let pinned = request
+        .extensions()
+        .get::<super::credential_route::PinnedCard>()
+        .filter(|pin| pin.app == "claude")
+        .map(|pin| pin.id.clone());
+    let provider = match pinned {
+        Some(id) => state
+            .db
+            .get_provider_by_id(&id, "claude")
+            .map_err(|e| ProxyError::DatabaseError(e.to_string()))?,
+        None => state
+            .provider_router
+            .select_providers("claude", None)
+            .await
+            .map_err(|e| ProxyError::Internal(e.to_string()))?
+            .into_iter()
+            .next(),
+    };
+    let Some(provider) = provider else {
         return Ok((StatusCode::NOT_FOUND, "Not Found").into_response());
     };
     if !super::providers::ClaudeAdapter::serves_captured_login(&provider) {
@@ -721,9 +767,17 @@ pub async fn handle_gemini(
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
     // Gemini carries the model name in the URI
-    let mut ctx = RequestContext::new(&state, &body, &headers, AppType::Gemini, "Gemini", "gemini")
-        .await?
-        .with_model_from_uri(&uri);
+    let mut ctx = RequestContext::new(
+        &state,
+        &body,
+        &headers,
+        &extensions,
+        AppType::Gemini,
+        "Gemini",
+        "gemini",
+    )
+    .await?
+    .with_model_from_uri(&uri);
 
     // Extract the full path and query parameters
     let endpoint = uri
@@ -842,5 +896,932 @@ async fn log_usage(
         is_streaming,
     ) {
         log::warn!("[USG-001] Failed to record usage: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::Database;
+    use crate::provider::Provider;
+    use crate::proxy::account_pool::{record_windows, AccountPoolConfig, QuotaWindow};
+    use crate::proxy::failover_switch::FailoverSwitchManager;
+    use crate::proxy::provider_router::ProviderRouter;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    /// A home folder of its own for the test, put back when it ends.
+    struct TestHome {
+        #[allow(dead_code)]
+        dir: tempfile::TempDir,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl TestHome {
+        fn new() -> Self {
+            let dir = tempfile::TempDir::new().expect("temp home");
+            let saved = ["HOME", "USERPROFILE", "SWITCHY_TEST_HOME"]
+                .into_iter()
+                .map(|key| {
+                    let old = std::env::var(key).ok();
+                    std::env::set_var(key, dir.path());
+                    (key, old)
+                })
+                .collect();
+            crate::settings::reload_settings().expect("reload settings");
+            Self { dir, saved }
+        }
+    }
+
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            for (key, old) in &self.saved {
+                match old {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = crate::settings::reload_settings();
+        }
+    }
+
+    fn week(id: &str, used: f64, reset: i64) {
+        record_windows(
+            id,
+            None,
+            vec![QuotaWindow {
+                limit_name: None,
+                window_minutes: 10080,
+                used_percent: used,
+                reset_at: Some(reset),
+            }],
+        );
+    }
+
+    // With every pooled account at its 99% limit the request used to go out.
+    // Switchy now answers it and sends nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_claude_request_with_every_pooled_account_at_its_limit_never_reaches_upstream() {
+        let _home = TestHome::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let upstream = axum::Router::new().fallback(axum::routing::post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "id": "msg",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "e2e-model",
+                    "content": [],
+                    "usage": { "input_tokens": 1, "output_tokens": 1 }
+                }))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+
+        let db = Arc::new(Database::memory().unwrap());
+        for id in ["e2e-limit-a", "e2e-limit-b"] {
+            db.save_provider(
+                "claude",
+                &Provider::with_id(
+                    id.into(),
+                    id.into(),
+                    json!({ "env": { "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "test" } }),
+                    None,
+                ),
+            )
+            .unwrap();
+            db.add_to_failover_queue("claude", id).unwrap();
+        }
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        db.set_account_pool_config(&AccountPoolConfig {
+            enabled: true,
+            threshold_percent: 98,
+            blocked_exit_countries: Vec::new(),
+            ..Default::default()
+        })
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        week("e2e-limit-a", 99.0, now + 7_200);
+        week("e2e-limit-b", 99.0, now + 3_600);
+
+        let state = ProxyState {
+            db: db.clone(),
+            config: Arc::new(RwLock::new(ProxyConfig::default())),
+            status: Arc::new(RwLock::new(ProxyStatus::default())),
+            start_time: Arc::new(RwLock::new(None)),
+            current_providers: Arc::new(RwLock::new(HashMap::new())),
+            provider_router: Arc::new(ProviderRouter::new(db.clone())),
+            app_handle: None,
+            failover_manager: Arc::new(FailoverSwitchManager::new(db.clone())),
+        };
+        let request = || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "model": "e2e-model",
+                        "max_tokens": 1,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+
+        let refused = handle_messages(State(state.clone()), request())
+            .await
+            .err()
+            .expect("answered by Switchy")
+            .into_response();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: i64 = refused
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("Retry-After")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (3_590..=3_600).contains(&retry_after),
+            "Retry-After {retry_after}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing went upstream");
+
+        // The next week of one account begins: it serves, alone.
+        week("e2e-limit-b", 1.0, now + 8 * 86_400);
+        let served = handle_messages(State(state.clone()), request())
+            .await
+            .ok()
+            .expect("served");
+        server.abort();
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state
+                .current_providers
+                .read()
+                .await
+                .get("claude")
+                .map(|(id, _)| id.clone()),
+            Some("e2e-limit-b".to_string())
+        );
+    }
+
+    /// A local relay answering every POST with `answer` (counted in `hits`),
+    /// and `/v1/usage` with what `balance` gives, as sub2api does.
+    async fn relay(
+        answer: impl Fn() -> (StatusCode, Value) + Clone + Send + Sync + 'static,
+        balance: impl Fn() -> f64 + Clone + Send + Sync + 'static,
+        hits: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let usage = move || {
+            let balance = balance.clone();
+            async move { Json(json!({ "balance": balance(), "isValid": true })) }
+        };
+        let app = axum::Router::new()
+            .route("/v1/usage", axum::routing::get(usage))
+            .fallback(axum::routing::post(move || {
+                let answer = answer.clone();
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = answer();
+                    (status, Json(body))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, server)
+    }
+
+    // A relay card out of balance answers every Claude request 403
+    // "insufficient balance", and Claude used to stay on it. Out of balance,
+    // a card is at its limit until its balance is back.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_relay_out_of_balance_is_passed_over_until_its_balance_is_back() {
+        use crate::proxy::account_pool::{held_for_balance, is_spent};
+        use std::sync::atomic::AtomicBool;
+        let _home = TestHome::new();
+        let message = || {
+            json!({
+                "id": "msg",
+                "type": "message",
+                "role": "assistant",
+                "model": "e2e-model",
+                "content": [],
+                "usage": { "input_tokens": 1, "output_tokens": 1 }
+            })
+        };
+        let topped_up = Arc::new(AtomicBool::new(false));
+        let (broke_hits, funded_hits) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (flag, also_flag) = (topped_up.clone(), topped_up.clone());
+        let (broke_url, broke_server) = relay(
+            move || {
+                if flag.load(Ordering::SeqCst) {
+                    (StatusCode::OK, message())
+                } else {
+                    (
+                        StatusCode::FORBIDDEN,
+                        json!({"error":{"message":"insufficient balance","type":"billing_error"},"type":"error"}),
+                    )
+                }
+            },
+            move || if also_flag.load(Ordering::SeqCst) { 30.0 } else { -0.32 },
+            broke_hits.clone(),
+        )
+        .await;
+        let (funded_url, funded_server) = relay(
+            move || (StatusCode::OK, message()),
+            || 50.0,
+            funded_hits.clone(),
+        )
+        .await;
+
+        let db = Arc::new(Database::memory().unwrap());
+        for (id, url) in [
+            ("e2e-broke-relay", &broke_url),
+            ("e2e-funded-relay", &funded_url),
+        ] {
+            db.save_provider(
+                "claude",
+                &Provider::with_id(
+                    id.into(),
+                    id.into(),
+                    json!({ "env": { "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "test" } }),
+                    None,
+                ),
+            )
+            .unwrap();
+            db.add_to_failover_queue("claude", id).unwrap();
+        }
+        crate::settings::set_current_provider(&AppType::Claude, Some("e2e-broke-relay")).unwrap();
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        db.set_account_pool_config(&AccountPoolConfig {
+            enabled: true,
+            threshold_percent: 98,
+            blocked_exit_countries: Vec::new(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let state = ProxyState {
+            db: db.clone(),
+            config: Arc::new(RwLock::new(ProxyConfig::default())),
+            status: Arc::new(RwLock::new(ProxyStatus::default())),
+            start_time: Arc::new(RwLock::new(None)),
+            current_providers: Arc::new(RwLock::new(HashMap::new())),
+            provider_router: Arc::new(ProviderRouter::new(db.clone())),
+            app_handle: None,
+            failover_manager: Arc::new(FailoverSwitchManager::new(db.clone())),
+        };
+        let request = || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "model": "e2e-model",
+                        "max_tokens": 1,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+
+        // The card Claude is on refuses for its balance: the next one serves,
+        // and Claude moves there.
+        let served = handle_messages(State(state.clone()), request())
+            .await
+            .ok()
+            .expect("served by the next account");
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(broke_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(funded_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state
+                .current_providers
+                .read()
+                .await
+                .get("claude")
+                .map(|(id, _)| id.as_str()),
+            Some("e2e-funded-relay")
+        );
+        let now = chrono::Utc::now().timestamp();
+        assert!(is_spent("e2e-broke-relay", None, 98, now));
+        // Its balance is read right after the refusal.
+        let mut at_refusal = None;
+        for _ in 0..50 {
+            at_refusal = held_for_balance()
+                .into_iter()
+                .find(|h| h.0 == "e2e-broke-relay")
+                .and_then(|h| h.2);
+            if at_refusal.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(at_refusal, Some(-0.32));
+
+        // Out of balance, it is sent no request.
+        let served = handle_messages(State(state.clone()), request())
+            .await
+            .ok()
+            .expect("served");
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(broke_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(funded_hits.load(Ordering::SeqCst), 2);
+
+        // With the other card at its limit too, Switchy answers 429 itself,
+        // naming when that card comes back.
+        let now = chrono::Utc::now().timestamp();
+        week("e2e-funded-relay", 99.0, now + 3_600);
+        let refused = handle_messages(State(state.clone()), request())
+            .await
+            .err()
+            .expect("answered by Switchy")
+            .into_response();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: i64 = refused
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("Retry-After")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (3_590..=3_600).contains(&retry_after),
+            "Retry-After {retry_after}"
+        );
+        assert_eq!(broke_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(funded_hits.load(Ordering::SeqCst), 2);
+
+        // Read again still below zero, it stays held; topped up, it serves.
+        crate::proxy::quota_recheck::recheck_balances(&db).await;
+        assert!(is_spent("e2e-broke-relay", None, 98, now));
+        topped_up.store(true, Ordering::SeqCst);
+        crate::proxy::quota_recheck::recheck_balances(&db).await;
+        assert!(!is_spent("e2e-broke-relay", None, 98, now));
+        let served = handle_messages(State(state.clone()), request())
+            .await
+            .ok()
+            .expect("served by the topped-up card");
+        broke_server.abort();
+        funded_server.abort();
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(broke_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(funded_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state
+                .current_providers
+                .read()
+                .await
+                .get("claude")
+                .map(|(id, _)| id.as_str()),
+            Some("e2e-broke-relay")
+        );
+    }
+
+    // With every Official card at its limit for Fable alone, Claude used to
+    // move to the relay on each Fable request and back on the next request
+    // for another model. The request moves; Claude stays.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_relay_serving_a_model_every_account_is_spent_for_leaves_claude_on_its_card() {
+        let _home = TestHome::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (url, server) = relay(
+            || {
+                (
+                    StatusCode::OK,
+                    json!({
+                        "id": "msg",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "e2e-fable",
+                        "content": [],
+                        "usage": { "input_tokens": 1, "output_tokens": 1 }
+                    }),
+                )
+            },
+            || 50.0,
+            hits.clone(),
+        )
+        .await;
+
+        let db = Arc::new(Database::memory().unwrap());
+        let cards = ["e2e-fable-card-a", "e2e-fable-card-b"];
+        for id in cards {
+            let mut card = Provider::with_id(id.into(), id.into(), json!({ "env": {} }), None);
+            card.category = Some("official".into());
+            card.meta = Some(crate::provider::ProviderMeta {
+                captured_claude_account: Some(crate::provider::CapturedClaudeAccountMeta {
+                    account_uuid: format!("{id}-account"),
+                    email_address: format!("{id}@example.com"),
+                    captured_at: 1,
+                }),
+                ..Default::default()
+            });
+            db.save_provider("claude", &card).unwrap();
+            db.add_to_failover_queue("claude", id).unwrap();
+        }
+        db.save_provider(
+            "claude",
+            &Provider::with_id(
+                "e2e-fable-relay".into(),
+                "e2e-fable-relay".into(),
+                json!({ "env": { "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "test" } }),
+                None,
+            ),
+        )
+        .unwrap();
+        db.add_to_failover_queue("claude", "e2e-fable-relay")
+            .unwrap();
+        db.set_current_provider("claude", cards[0]).unwrap();
+        crate::settings::set_current_provider(&AppType::Claude, Some(cards[0])).unwrap();
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        db.set_account_pool_config(&AccountPoolConfig {
+            enabled: true,
+            threshold_percent: 98,
+            blocked_exit_countries: Vec::new(),
+            ..Default::default()
+        })
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let read = |id: &str, week: f64| {
+            record_windows(
+                id,
+                Some("e2e-fable"),
+                vec![
+                    QuotaWindow {
+                        limit_name: None,
+                        window_minutes: 10080,
+                        used_percent: week,
+                        reset_at: Some(now + 86_400),
+                    },
+                    QuotaWindow {
+                        limit_name: Some("7d_oi".into()),
+                        window_minutes: 10080,
+                        used_percent: 99.0,
+                        reset_at: Some(now + 86_400),
+                    },
+                ],
+            )
+        };
+        for id in cards {
+            read(id, 70.0);
+        }
+
+        let state = ProxyState {
+            db: db.clone(),
+            config: Arc::new(RwLock::new(ProxyConfig::default())),
+            status: Arc::new(RwLock::new(ProxyStatus::default())),
+            start_time: Arc::new(RwLock::new(None)),
+            current_providers: Arc::new(RwLock::new(HashMap::new())),
+            provider_router: Arc::new(ProviderRouter::new(db.clone())),
+            app_handle: None,
+            failover_manager: Arc::new(FailoverSwitchManager::new(db.clone())),
+        };
+        let request = || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "model": "e2e-fable",
+                        "max_tokens": 1,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+
+        // The cards have room for other models: the relay serves the Fable
+        // request and Claude stays on its card.
+        let served = handle_messages(State(state.clone()), request())
+            .await
+            .ok()
+            .expect("served by the relay");
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(state.status.read().await.failover_count, 0, "no switch");
+
+        // With no room left on either card, the relay serves for good and
+        // Claude moves to it.
+        for id in cards {
+            read(id, 99.0);
+        }
+        let served = handle_messages(State(state.clone()), request())
+            .await
+            .ok()
+            .expect("served by the relay");
+        server.abort();
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(state.status.read().await.failover_count, 1, "a switch");
+    }
+
+    // Claude's card, whose week ends first, is at its limit for Fable alone.
+    // One Fable request used to move Claude to the only card with Fable left,
+    // and the hold that followed kept Opus, Sonnet and Haiku there too. The
+    // Fable request moves; Claude stays on its card, which keeps its place
+    // for every other model.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_request_for_a_model_claudes_card_is_out_of_moves_and_claude_stays() {
+        let _home = TestHome::new();
+        let now = chrono::Utc::now().timestamp();
+        let day = 86_400;
+        let (out, room) = ("e2e-out-of-fable", "e2e-room-for-fable");
+        let token = |id: &str| format!("{id}-token");
+
+        // Anthropic, for both cards: Fable on `out` is refused for Fable's
+        // week alone, with a 429 carrying the unified headers.
+        let served_by = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = served_by.clone();
+        let refused_token = token(out);
+        let upstream = axum::Router::new().fallback(axum::routing::post(
+            move |headers: axum::http::HeaderMap, body: Bytes| {
+                let seen = seen.clone();
+                let refused_token = refused_token.clone();
+                async move {
+                    let bearer = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .trim_start_matches("Bearer ")
+                        .to_string();
+                    let model = serde_json::from_slice::<Value>(&body)
+                        .ok()
+                        .and_then(|b| b.get("model").and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_default();
+                    seen.lock().unwrap().push(bearer.clone());
+                    let response = axum::response::Response::builder();
+                    if bearer == refused_token && model == "e2e-fable" {
+                        let reset = (now + day).to_string();
+                        response
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header("anthropic-ratelimit-unified-status", "rejected")
+                            .header("anthropic-ratelimit-unified-7d-status", "allowed")
+                            .header("anthropic-ratelimit-unified-7d-utilization", "0.86")
+                            .header("anthropic-ratelimit-unified-7d-reset", reset.as_str())
+                            .header("anthropic-ratelimit-unified-7d_oi-status", "rejected")
+                            .header("anthropic-ratelimit-unified-7d_oi-utilization", "1.0")
+                            .header("anthropic-ratelimit-unified-7d_oi-reset", reset.as_str())
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(
+                                json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "rate_limit_error",
+                                        "message": "This request would exceed your account's rate limit. Please try again later."
+                                    }
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap()
+                    } else {
+                        response
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(
+                                json!({
+                                    "id": "msg",
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "model": model,
+                                    "content": [],
+                                    "usage": { "input_tokens": 1, "output_tokens": 1 }
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap()
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        *crate::proxy::claude_pool::TEST_API_BASE_URL.lock().unwrap() = Some(url);
+
+        let db = Arc::new(Database::memory().unwrap());
+        for id in [out, room] {
+            let mut card = Provider::with_id(id.into(), id.into(), json!({ "env": {} }), None);
+            card.category = Some("official".into());
+            card.meta = Some(crate::provider::ProviderMeta {
+                captured_claude_account: Some(crate::provider::CapturedClaudeAccountMeta {
+                    account_uuid: format!("{id}-account"),
+                    email_address: format!("{id}@example.com"),
+                    captured_at: 1,
+                }),
+                ..Default::default()
+            });
+            let path = crate::services::claude_account::paths::snapshot_credentials_path(id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                json!({ "claudeAiOauth": {
+                    "accessToken": token(id),
+                    "refreshToken": format!("{id}-refresh"),
+                    "expiresAt": chrono::Utc::now().timestamp_millis() + day * 1000,
+                } })
+                .to_string(),
+            )
+            .unwrap();
+            db.save_provider("claude", &card).unwrap();
+            db.add_to_failover_queue("claude", id).unwrap();
+        }
+        let put_claude_on = |id: &str| {
+            db.set_current_provider("claude", id).unwrap();
+            crate::settings::set_current_provider(&AppType::Claude, Some(id)).unwrap();
+        };
+        put_claude_on(out);
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        db.set_account_pool_config(&AccountPoolConfig {
+            enabled: true,
+            threshold_percent: 98,
+            blocked_exit_countries: Vec::new(),
+            ..Default::default()
+        })
+        .unwrap();
+        // `out`'s week ends four days before `room`'s; both have room in it.
+        week(out, 86.0, now + day);
+        week(room, 97.0, now + 5 * day);
+
+        let state = ProxyState {
+            db: db.clone(),
+            config: Arc::new(RwLock::new(ProxyConfig::default())),
+            status: Arc::new(RwLock::new(ProxyStatus::default())),
+            start_time: Arc::new(RwLock::new(None)),
+            current_providers: Arc::new(RwLock::new(HashMap::new())),
+            provider_router: Arc::new(ProviderRouter::new(db.clone())),
+            app_handle: None,
+            failover_manager: Arc::new(FailoverSwitchManager::new(db.clone())),
+        };
+        let request = |model: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "model": model,
+                        "max_tokens": 1,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        let last_served_by = || served_by.lock().unwrap().last().cloned();
+        let mut switches = Vec::new();
+        for (model, claude_on) in [
+            // Anthropic refuses `out` Fable alone: `room` serves the request,
+            // and Claude stays on `out`.
+            ("e2e-fable", out),
+            // Known to be out of Fable, `out` is passed over for it at once.
+            ("e2e-fable", out),
+            // Opus stays on `out`.
+            ("e2e-opus", out),
+            // With Claude on `room`, Opus goes back to `out`, whose week ends
+            // first: no Fable request holds it off.
+            ("e2e-opus", room),
+        ] {
+            put_claude_on(claude_on);
+            let served = handle_messages(State(state.clone()), request(model))
+                .await
+                .ok()
+                .expect("served");
+            assert_eq!(served.status(), StatusCode::OK);
+            switches.push((last_served_by(), state.status.read().await.failover_count));
+        }
+        assert_eq!(
+            switches,
+            [
+                (Some(token(room)), 0),
+                (Some(token(room)), 0),
+                (Some(token(out)), 0),
+                (Some(token(out)), 1),
+            ]
+        );
+        assert_eq!(served_by.lock().unwrap()[0], token(out), "refused first");
+
+        // At its limit account-wide, `out` is out of more than Fable, and
+        // Claude moves.
+        put_claude_on(out);
+        week(out, 99.0, now + day);
+        let served = handle_messages(State(state.clone()), request("e2e-fable"))
+            .await
+            .ok()
+            .expect("served");
+        *crate::proxy::claude_pool::TEST_API_BASE_URL.lock().unwrap() = None;
+        server.abort();
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(last_served_by(), Some(token(room)));
+        assert_eq!(state.status.read().await.failover_count, 2, "a switch");
+    }
+
+    // SW417: a card's own address, and a card's key on the open route, are
+    // served by that card alone, with its credential, while Claude stays on
+    // its own account; a key that matches no card goes nowhere.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_card_is_served_at_its_address_and_by_its_key_and_claude_stays() {
+        let _home = TestHome::new();
+        let pool = "e2e-pool-account";
+        let relay = "a1b2c3d4-e2e0-4000-8000-relaycard0001";
+        let relay_key = "sk-relay-e2e-key-0123456789";
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let record = seen.clone();
+        let upstream = axum::Router::new().fallback(axum::routing::post(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let record = record.clone();
+                async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .or_else(|| headers.get("x-api-key"))
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .trim_start_matches("Bearer ")
+                        .to_string();
+                    record.lock().unwrap().push((uri.path().to_string(), auth));
+                    axum::Json(json!({
+                        "id": "msg",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "e2e-opus",
+                        "content": [],
+                        "usage": { "input_tokens": 1, "output_tokens": 1 }
+                    }))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        *crate::proxy::claude_pool::TEST_API_BASE_URL.lock().unwrap() = Some(url.clone());
+
+        let db = Arc::new(Database::memory().unwrap());
+        let mut account = Provider::with_id(pool.into(), pool.into(), json!({ "env": {} }), None);
+        account.category = Some("official".into());
+        account.meta = Some(crate::provider::ProviderMeta {
+            captured_claude_account: Some(crate::provider::CapturedClaudeAccountMeta {
+                account_uuid: "e2e-pool-uuid".into(),
+                email_address: "pool@example.com".into(),
+                captured_at: 1,
+            }),
+            ..Default::default()
+        });
+        let path = crate::services::claude_account::paths::snapshot_credentials_path(pool);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({ "claudeAiOauth": {
+                "accessToken": "pool-token",
+                "refreshToken": "pool-refresh",
+                "expiresAt": chrono::Utc::now().timestamp_millis() + 86_400_000,
+            } })
+            .to_string(),
+        )
+        .unwrap();
+        db.save_provider("claude", &account).unwrap();
+        db.add_to_failover_queue("claude", pool).unwrap();
+        let mut card = Provider::with_id(
+            relay.into(),
+            "RouteMux".into(),
+            json!({ "env": { "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": relay_key } }),
+            None,
+        );
+        card.category = Some("third_party".into());
+        db.save_provider("claude", &card).unwrap();
+        db.set_current_provider("claude", pool).unwrap();
+        crate::settings::set_current_provider(&AppType::Claude, Some(pool)).unwrap();
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let state = ProxyState {
+            db: db.clone(),
+            config: Arc::new(RwLock::new(ProxyConfig::default())),
+            status: Arc::new(RwLock::new(ProxyStatus::default())),
+            start_time: Arc::new(RwLock::new(None)),
+            current_providers: Arc::new(RwLock::new(HashMap::new())),
+            provider_router: Arc::new(ProviderRouter::new(db.clone())),
+            app_handle: None,
+            failover_manager: Arc::new(FailoverSwitchManager::new(db.clone())),
+        };
+        // As the server takes a request: admitted first, then routed.
+        let send = |uri: &str, key: Option<&str>| {
+            let mut builder = axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json");
+            if let Some(key) = key {
+                builder = builder.header("x-api-key", key);
+            }
+            let (mut parts, body) = builder
+                .body(axum::body::Body::from(
+                    json!({
+                        "model": "e2e-opus",
+                        "max_tokens": 1,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+                .into_parts();
+            let admitted = crate::proxy::credential_route::admit(&db, &mut parts);
+            (admitted, axum::http::Request::from_parts(parts, body))
+        };
+
+        for (uri, key) in [
+            // At its address, whatever key the request carries.
+            (
+                format!("/card/{relay}/v1/messages"),
+                Some("sk-not-this-cards-0000"),
+            ),
+            ("/card/a1b2c3d4/v1/messages".to_string(), None),
+            // By its key, on the open route.
+            ("/v1/messages".to_string(), Some(relay_key)),
+        ] {
+            let (admitted, request) = send(&uri, key);
+            admitted.expect("admitted");
+            let served = handle_messages(State(state.clone()), request)
+                .await
+                .ok()
+                .expect("served");
+            assert_eq!(served.status(), StatusCode::OK, "{uri}");
+            assert_eq!(
+                seen.lock().unwrap().last().cloned(),
+                Some(("/v1/messages".to_string(), relay_key.to_string())),
+                "{uri}"
+            );
+        }
+        // Claude stayed on its account: no switch, nothing shown as its target.
+        assert_eq!(state.status.read().await.failover_count, 0);
+        assert!(state.current_providers.read().await.get("claude").is_none());
+        assert_eq!(
+            crate::settings::get_current_provider(&AppType::Claude).as_deref(),
+            Some(pool)
+        );
+
+        // No credential: the pool serves it with its own login.
+        let (admitted, request) = send("/v1/messages", None);
+        admitted.expect("admitted");
+        let served = handle_messages(State(state.clone()), request)
+            .await
+            .ok()
+            .expect("served");
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(
+            seen.lock().unwrap().last().map(|(_, auth)| auth.clone()),
+            Some("pool-token".to_string())
+        );
+
+        // A key that matches no card is answered by Switchy and sent nowhere.
+        let before = seen.lock().unwrap().len();
+        let (admitted, _) = send("/v1/messages", Some("sk-ant-api03-no-such-card-0000"));
+        let refused = admitted.expect_err("refused");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(seen.lock().unwrap().len(), before);
+
+        *crate::proxy::claude_pool::TEST_API_BASE_URL.lock().unwrap() = None;
+        server.abort();
     }
 }

@@ -41,11 +41,56 @@ impl ProviderRouter {
     /// - failover on: only the failover queue, current provider first, then the rest in queue order (P1 → P2 → ...)
     ///
     /// `model` is the model the request asks for; rotation counts only the
-    /// quota windows that apply to it.
+    /// quota windows that apply to it. Accounts at their switch-away limit
+    /// are listed last: this is the switching order as shown.
     pub async fn select_providers(
         &self,
         app_type: &str,
         model: Option<&str>,
+    ) -> Result<Vec<Provider>, AppError> {
+        self.select(app_type, model, false).await
+    }
+
+    /// The accounts that serve one request for `model`, in the order to try
+    /// them. While the pool rotates the app's accounts (failover and rotation
+    /// on, nothing picked by hand), an account at its switch-away limit for
+    /// `model` serves nothing: it is left out, and when no account below its
+    /// limit is left the request is refused with `AppError::PoolAtLimit`, so
+    /// nothing goes upstream. A card held for a balance used up is at its
+    /// limit (`account_pool::record_out_of_balance`). A Claude card whose
+    /// login has lapsed counts as one at its limit there; when only lapsed
+    /// cards are left and none of the accounts is at its limit, they are
+    /// still tried, so their own answer reaches Claude.
+    pub async fn select_for_request(
+        &self,
+        app_type: &str,
+        model: Option<&str>,
+    ) -> Result<Vec<Provider>, AppError> {
+        self.select(app_type, model, true).await
+    }
+
+    /// The pool's switch-away limit while it rotates `app_type`'s accounts:
+    /// failover and rotation on, and no account picked by hand. `None`
+    /// otherwise.
+    pub async fn rotating_threshold(&self, app_type: &str) -> Option<u8> {
+        if !matches!(app_type, "codex" | "claude") || super::manual_hold::held(app_type).is_some() {
+            return None;
+        }
+        let failover = self
+            .db
+            .get_proxy_config_for_app(app_type)
+            .await
+            .ok()?
+            .auto_failover_enabled;
+        let pool = self.db.get_account_pool_config().unwrap_or_default();
+        (failover && pool.enabled).then_some(pool.threshold_percent)
+    }
+
+    async fn select(
+        &self,
+        app_type: &str,
+        model: Option<&str>,
+        for_request: bool,
     ) -> Result<Vec<Provider>, AppError> {
         let mut result = Vec::new();
         let mut total_providers = 0usize;
@@ -94,7 +139,8 @@ impl ProviderRouter {
                 };
 
                 // Claude keeps the selected account through request failures;
-                // only a quota refusal in the forwarder may try another one.
+                // only a quota or balance refusal or a lapsed login in the
+                // forwarder may try another one.
                 if app_type == "claude" {
                     result.push(provider);
                     continue;
@@ -128,12 +174,55 @@ impl ProviderRouter {
             }
         }
 
-        // Quota-driven rotation uses the user's configured threshold.
-        if matches!(app_type, "codex" | "claude") && result.len() > 1 {
+        // Quota-driven rotation uses the user's configured threshold. Accounts
+        // at their limit go behind the others in the switching order, and a
+        // request is sent to none of them.
+        let mut at_limit = Vec::new();
+        let mut pool_threshold = 0;
+        if matches!(app_type, "codex" | "claude") && auto_failover_enabled && !result.is_empty() {
             let pool = self.db.get_account_pool_config().unwrap_or_default();
             if pool.enabled {
-                result = super::account_pool::order_by_quota(result, model, pool.threshold_percent);
+                pool_threshold = pool.threshold_percent;
+                (result, at_limit) =
+                    super::account_pool::split_by_quota(result, model, pool.threshold_percent);
             }
+        }
+        if !for_request {
+            result.append(&mut at_limit);
+        }
+
+        // A Claude card whose login was refused or has expired goes behind
+        // every other account until it is signed in again, as one at its
+        // limit does; it stays in the list, so with nothing else left and no
+        // account at its limit its own answer reaches the client.
+        let is_lapsed = |p: &Provider| app_type == "claude" && super::claude_pool::login_lapsed(p);
+        if app_type == "claude" && result.len() > 1 {
+            let (usable, lapsed): (Vec<_>, Vec<_>) =
+                result.into_iter().partition(|p| !is_lapsed(p));
+            result = usable.into_iter().chain(lapsed).collect();
+        }
+
+        // Every account the request could go to is at its limit, or has a
+        // lapsed login: Switchy answers the request itself.
+        if !at_limit.is_empty() && result.iter().all(is_lapsed) {
+            if circuit_open_count > 0 {
+                log::warn!(
+                    "[{app_type}] [FO-004] The accounts below their limit are circuit-broken; the others are at their limit"
+                );
+                return Err(AppError::AllProvidersCircuitOpen);
+            }
+            let retry_at = super::account_pool::first_back_below_limit(
+                &at_limit,
+                model,
+                pool_threshold,
+                chrono::Utc::now().timestamp(),
+            );
+            log::warn!(
+                "[{app_type}] [FO-006] Every pooled account is at its switch-away limit{}; answering 429 without sending upstream (the first comes back below it at {})",
+                model.map(|m| format!(" for {m}")).unwrap_or_default(),
+                retry_at.map_or("an unknown time".to_string(), |at| at.to_string())
+            );
+            return Err(AppError::PoolAtLimit { retry_at });
         }
 
         if result.is_empty() {
@@ -580,6 +669,454 @@ mod tests {
             assert!(permit.allowed);
             assert!(!permit.used_half_open_permit);
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_claude_card_whose_login_has_lapsed_goes_behind_the_others() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for (id, deadline) in [
+            ("lapsed-card", now_ms - 1_000),
+            ("fine-card", now_ms + 86_400_000),
+        ] {
+            let mut card = Provider::with_id(id.into(), id.into(), json!({}), None);
+            card.category = Some("official".into());
+            card.meta = Some(crate::provider::ProviderMeta {
+                captured_claude_account: Some(crate::provider::CapturedClaudeAccountMeta {
+                    account_uuid: format!("{id}-account"),
+                    email_address: format!("{id}@example.com"),
+                    captured_at: 1,
+                }),
+                ..Default::default()
+            });
+            db.save_provider("claude", &card).unwrap();
+            db.add_to_failover_queue("claude", id).unwrap();
+            let path = crate::services::claude_account::paths::snapshot_credentials_path(id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                json!({ "claudeAiOauth": {
+                    "accessToken": "a",
+                    "refreshToken": format!("r-{id}"),
+                    "expiresAt": now_ms + 3_600_000,
+                    "refreshTokenExpiresAt": deadline,
+                } })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        db.set_current_provider("claude", "lapsed-card").unwrap();
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        db.set_account_pool_config(&super::super::account_pool::AccountPoolConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let router = ProviderRouter::new(db.clone());
+
+        let providers = router.select_providers("claude", None).await.unwrap();
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["fine-card", "lapsed-card"],
+            "the lapsed card stays in the list, last"
+        );
+
+        // A pick by hand still serves the lapsed card alone.
+        super::super::manual_hold::hold("claude", "lapsed-card");
+        let held = router.select_providers("claude", None).await.unwrap();
+        super::super::manual_hold::release("claude");
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id, "lapsed-card");
+    }
+
+    use super::super::account_pool::{record_windows, AccountPoolConfig, QuotaWindow};
+
+    /// Puts `ids` in `app`'s failover queue, the first current, with failover
+    /// and rotation on at `threshold`.
+    async fn pool_of(db: &Arc<Database>, app: &str, ids: &[&str], threshold: u8) {
+        for id in ids {
+            db.save_provider(
+                app,
+                &Provider::with_id(id.to_string(), id.to_string(), json!({}), None),
+            )
+            .unwrap();
+            db.add_to_failover_queue(app, id).unwrap();
+        }
+        db.set_current_provider(app, ids[0]).unwrap();
+        let mut config = db.get_proxy_config_for_app(app).await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        db.set_account_pool_config(&AccountPoolConfig {
+            enabled: true,
+            threshold_percent: threshold,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    fn week(id: &str, used: f64, reset: i64) {
+        record_windows(
+            id,
+            None,
+            vec![QuotaWindow {
+                limit_name: None,
+                window_minutes: 10080,
+                used_percent: used,
+                reset_at: Some(reset),
+            }],
+        );
+    }
+
+    fn ids(providers: Vec<Provider>) -> Vec<String> {
+        providers.into_iter().map(|p| p.id).collect()
+    }
+
+    fn refused_until(result: Result<Vec<Provider>, AppError>) -> Option<i64> {
+        match result {
+            Err(AppError::PoolAtLimit { retry_at }) => retry_at,
+            other => panic!(
+                "expected every account at its limit, got {:?}",
+                other.map(ids)
+            ),
+        }
+    }
+
+    // With every account at its 99% limit the request used to go out, and
+    // the accounts were run to 100%.
+    #[tokio::test]
+    #[serial]
+    async fn no_request_goes_out_while_every_pooled_account_is_at_its_limit() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        pool_of(
+            &db,
+            "claude",
+            &["at-limit-a", "at-limit-b", "at-limit-c"],
+            98,
+        )
+        .await;
+        let now = chrono::Utc::now().timestamp();
+        let day = 86_400;
+        week("at-limit-a", 99.0, now + 2 * day);
+        week("at-limit-b", 98.0, now + day);
+        week("at-limit-c", 50.0, now + 3 * day);
+        let router = ProviderRouter::new(db.clone());
+
+        // One below its limit serves alone; the others are not tried after it.
+        assert_eq!(
+            ids(router.select_for_request("claude", None).await.unwrap()),
+            ["at-limit-c"]
+        );
+        // The switching order shown still lists every account.
+        assert_eq!(
+            router.select_providers("claude", None).await.unwrap().len(),
+            3
+        );
+
+        week("at-limit-c", 99.0, now + 3 * day);
+        assert_eq!(
+            refused_until(router.select_for_request("claude", None).await),
+            Some(now + day),
+            "answered until the first account comes back below its limit"
+        );
+        assert_eq!(
+            router.select_providers("claude", None).await.unwrap().len(),
+            3
+        );
+
+        // Its next week begins: it serves again.
+        week("at-limit-b", 1.0, now + 8 * day);
+        assert_eq!(
+            ids(router.select_for_request("claude", None).await.unwrap()),
+            ["at-limit-b"]
+        );
+    }
+
+    // With the Official cards at Fable's limit and held after each Fable
+    // request, a relay used to serve Opus, Sonnet and Haiku too while the
+    // cards had room for them.
+    #[tokio::test]
+    #[serial]
+    async fn a_relay_serves_only_what_no_subscription_account_has_room_for() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        let cards = ["fable-spent-a", "fable-spent-b"];
+        pool_of(&db, "claude", &["kuai-relay", cards[0], cards[1]], 98).await;
+        let now = chrono::Utc::now().timestamp();
+        let day = 86_400;
+        for (id, used, reset) in [(cards[0], 84.0, now + day), (cards[1], 71.0, now + 2 * day)] {
+            let mut card = db.get_provider_by_id(id, "claude").unwrap().unwrap();
+            card.category = Some("official".into());
+            card.meta = Some(crate::provider::ProviderMeta {
+                captured_claude_account: Some(crate::provider::CapturedClaudeAccountMeta {
+                    account_uuid: format!("{id}-account"),
+                    email_address: format!("{id}@example.com"),
+                    captured_at: 1,
+                }),
+                ..Default::default()
+            });
+            db.save_provider("claude", &card).unwrap();
+            record_windows(
+                id,
+                Some("relay-router-fable"),
+                vec![
+                    QuotaWindow {
+                        limit_name: None,
+                        window_minutes: 10080,
+                        used_percent: used,
+                        reset_at: Some(reset),
+                    },
+                    QuotaWindow {
+                        limit_name: Some("7d_oi".into()),
+                        window_minutes: 10080,
+                        used_percent: 99.0,
+                        reset_at: Some(reset),
+                    },
+                ],
+            );
+        }
+        let router = ProviderRouter::new(db.clone());
+
+        // Claude is on the relay, which served the last Fable request.
+        assert_eq!(
+            ids(router
+                .select_for_request("claude", Some("relay-router-fable"))
+                .await
+                .unwrap()),
+            ["kuai-relay"]
+        );
+        // Any other model goes to the cards first; the relay only follows
+        // them.
+        assert_eq!(
+            ids(router
+                .select_for_request("claude", Some("relay-router-opus"))
+                .await
+                .unwrap()),
+            ["fable-spent-a", "fable-spent-b", "kuai-relay"]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_model_with_its_own_limit_is_refused_only_for_that_model() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        pool_of(&db, "claude", &["scoped-limit-a", "scoped-limit-b"], 98).await;
+        let now = chrono::Utc::now().timestamp();
+        let day = 86_400;
+        for (id, fable_reset) in [
+            ("scoped-limit-a", now + 2 * day),
+            ("scoped-limit-b", now + day),
+        ] {
+            record_windows(
+                id,
+                Some("scoped-limit-fable"),
+                vec![
+                    QuotaWindow {
+                        limit_name: None,
+                        window_minutes: 10080,
+                        used_percent: 50.0,
+                        reset_at: Some(now + 5 * day),
+                    },
+                    QuotaWindow {
+                        limit_name: Some("7d_oi".into()),
+                        window_minutes: 10080,
+                        used_percent: 99.0,
+                        reset_at: Some(fable_reset),
+                    },
+                ],
+            );
+        }
+        let router = ProviderRouter::new(db.clone());
+        assert_eq!(
+            refused_until(
+                router
+                    .select_for_request("claude", Some("scoped-limit-fable"))
+                    .await
+            ),
+            Some(now + day)
+        );
+        assert_eq!(
+            router
+                .select_for_request("claude", Some("scoped-limit-opus"))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_account_at_its_own_lower_limit_counts_as_at_its_limit() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        pool_of(&db, "claude", &["own-limit-a", "own-limit-b"], 99).await;
+        let mut low = db
+            .get_provider_by_id("own-limit-b", "claude")
+            .unwrap()
+            .unwrap();
+        low.meta = Some(crate::provider::ProviderMeta {
+            rotation_threshold_percent: Some(90),
+            ..Default::default()
+        });
+        db.save_provider("claude", &low).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        week("own-limit-a", 99.0, now + 86_400);
+        week("own-limit-b", 92.0, now + 3_600);
+        let router = ProviderRouter::new(db.clone());
+        assert_eq!(
+            refused_until(router.select_for_request("claude", None).await),
+            Some(now + 3_600)
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_account_picked_by_hand_or_with_switching_off_is_still_served_at_its_limit() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        pool_of(&db, "claude", &["by-hand-a", "by-hand-b"], 98).await;
+        let now = chrono::Utc::now().timestamp();
+        week("by-hand-a", 99.0, now + 3_600);
+        week("by-hand-b", 99.0, now + 7_200);
+        let router = ProviderRouter::new(db.clone());
+        assert_eq!(router.rotating_threshold("claude").await, Some(98));
+
+        super::super::manual_hold::lock("claude", "by-hand-b");
+        let held = router.select_for_request("claude", None).await;
+        let rotating = router.rotating_threshold("claude").await;
+        super::super::manual_hold::unlock("claude");
+        assert_eq!(ids(held.unwrap()), ["by-hand-b"]);
+        assert_eq!(rotating, None);
+
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = false;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        assert_eq!(
+            ids(router.select_for_request("claude", None).await.unwrap()),
+            ["by-hand-a"]
+        );
+        assert_eq!(router.rotating_threshold("claude").await, None);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_lapsed_claude_card_counts_as_at_its_limit_but_alone_still_answers() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for (id, deadline) in [
+            ("limit-lapsed-card", now_ms - 1_000),
+            ("limit-spent-card", now_ms + 86_400_000),
+        ] {
+            let mut card = Provider::with_id(id.into(), id.into(), json!({}), None);
+            card.category = Some("official".into());
+            card.meta = Some(crate::provider::ProviderMeta {
+                captured_claude_account: Some(crate::provider::CapturedClaudeAccountMeta {
+                    account_uuid: format!("{id}-account"),
+                    email_address: format!("{id}@example.com"),
+                    captured_at: 1,
+                }),
+                ..Default::default()
+            });
+            db.save_provider("claude", &card).unwrap();
+            db.add_to_failover_queue("claude", id).unwrap();
+            let path = crate::services::claude_account::paths::snapshot_credentials_path(id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                json!({ "claudeAiOauth": {
+                    "accessToken": "a",
+                    "refreshToken": format!("r-{id}"),
+                    "expiresAt": now_ms + 3_600_000,
+                    "refreshTokenExpiresAt": deadline,
+                } })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        db.set_current_provider("claude", "limit-spent-card")
+            .unwrap();
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        db.set_account_pool_config(&AccountPoolConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        week("limit-spent-card", 99.0, now + 3_600);
+        let router = ProviderRouter::new(db.clone());
+
+        assert_eq!(
+            refused_until(router.select_for_request("claude", None).await),
+            Some(now + 3_600),
+            "the lapsed card cannot serve, the other is at its limit"
+        );
+
+        // With no account at its limit, the lapsed card is still tried and
+        // its own answer reaches Claude.
+        db.remove_from_failover_queue("claude", "limit-spent-card")
+            .unwrap();
+        assert_eq!(
+            ids(router.select_for_request("claude", None).await.unwrap()),
+            ["limit-lapsed-card"]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn codex_is_served_by_an_account_below_its_limit_and_refused_with_none() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        db.update_circuit_breaker_config(&CircuitBreakerConfig {
+            failure_threshold: 1,
+            timeout_seconds: 3_600,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        pool_of(
+            &db,
+            "codex",
+            &["codex-limit-a", "codex-limit-b", "codex-limit-relay"],
+            98,
+        )
+        .await;
+        let now = chrono::Utc::now().timestamp();
+        week("codex-limit-a", 99.0, now + 3_600);
+        week("codex-limit-b", 100.0, now + 7_200);
+        let router = ProviderRouter::new(db.clone());
+
+        // A relay reports no usage, so it is never at its limit.
+        assert_eq!(
+            ids(router.select_for_request("codex", None).await.unwrap()),
+            ["codex-limit-relay"]
+        );
+        db.remove_from_failover_queue("codex", "codex-limit-relay")
+            .unwrap();
+        assert_eq!(
+            refused_until(router.select_for_request("codex", None).await),
+            Some(now + 3_600)
+        );
+
+        // An account below its limit whose circuit is open is not counted as
+        // at its limit: that answer is the open circuit's.
+        week("codex-limit-a", 1.0, now + 7 * 86_400);
+        router
+            .record_result("codex-limit-a", "codex", false, false, Some("fail".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            router.select_for_request("codex", None).await,
+            Err(AppError::AllProvidersCircuitOpen)
+        ));
     }
 
     #[tokio::test]

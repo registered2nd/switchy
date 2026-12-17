@@ -54,6 +54,10 @@ pub enum AppError {
     AllProvidersCircuitOpen,
     #[error("No providers configured")]
     NoProvidersConfigured,
+    /// Every pooled account is at its switch-away limit; `retry_at` is when
+    /// the first comes back below it (unix seconds), when known.
+    #[error("Every pooled account is at its switch-away limit")]
+    PoolAtLimit { retry_at: Option<i64> },
 }
 
 impl AppError {

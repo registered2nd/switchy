@@ -50,6 +50,8 @@ pub async fn accounts(State(state): State<ProxyState>) -> Json<Value> {
                             &p,
                             pool.threshold_percent,
                         ),
+                        "needsSignIn": super::claude_pool::login_lapsed(&p)
+                            || super::codex_pool::needs_sign_in(&p),
                         "quota": quotas.get(&p.id),
                     })
                 })

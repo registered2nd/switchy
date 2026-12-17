@@ -33,6 +33,9 @@ pub fn map_proxy_error_to_status(error: &ProxyError) -> u16 {
         // No provider configured: 503 Service Unavailable
         ProxyError::NoProvidersConfigured => 503,
 
+        // Every pooled account at its switch-away limit: 429, answered by Switchy
+        ProxyError::PoolAtLimit { .. } => 429,
+
         // Retries exhausted: 503 Service Unavailable
         ProxyError::MaxRetriesExceeded => 503,
 

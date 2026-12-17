@@ -377,6 +377,10 @@ pub fn run() {
                 }
             }
 
+            // The pool starts from the quota readings the last run kept, before
+            // the proxy can serve a request
+            crate::proxy::account_pool::keep_quota_history(app.state::<AppState>().db.clone());
+
             // Crash recovery and automatic proxy-state restore
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -422,7 +426,10 @@ pub fn run() {
                 // the user has asked for it. Off by default; the sweep reads
                 // the switch itself and does nothing while it is off.
                 crate::proxy::keep_warm::start(state.db.clone());
-                crate::proxy::account_pool::keep_quota_history(state.db.clone());
+
+                // Read pooled accounts at their limit again every eight hours,
+                // so a reset before the one recorded is noticed.
+                crate::proxy::quota_recheck::start(state.db.clone());
 
                 // Periodic backup check (on startup)
                 if let Err(e) = state.db.periodic_backup_if_needed() {
@@ -456,6 +463,10 @@ pub fn run() {
             services::credential_mirror::start(app.state::<AppState>().db.clone());
             crate::proxy::codex_pool::set_app_handle(app.handle().clone());
             crate::proxy::codex_engine::start(app.handle().clone());
+            crate::proxy::login_watch::start(
+                app.state::<AppState>().db.clone(),
+                app.handle().clone(),
+            );
             services::credential_mirror::start_codex(app.state::<AppState>().db.clone());
 
             // Linux: disable WebKitGTK hardware acceleration so an EGL init failure cannot cause a white screen
@@ -536,6 +547,7 @@ pub fn run() {
             commands::read_live_provider_settings,
             commands::get_settings,
             commands::save_settings,
+            commands::set_login_alert_command,
             commands::get_rectifier_config,
             commands::set_rectifier_config,
             commands::get_account_pool_config,

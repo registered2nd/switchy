@@ -798,7 +798,7 @@ pub fn cancel_refresh(socket: &str) -> Result<(), String> {
 
 /// `Ubuntu-22.04` from `\\wsl$\Ubuntu-22.04\home\...` or
 /// `\\wsl.localhost\Ubuntu-22.04\home\...`.
-fn wsl_distro(config_dir: &Path) -> Option<String> {
+pub(crate) fn wsl_distro(config_dir: &Path) -> Option<String> {
     let text = config_dir.to_string_lossy().replace('/', "\\");
     let rest = text
         .strip_prefix("\\\\wsl$\\")

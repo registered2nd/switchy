@@ -141,6 +141,13 @@ impl ProxyServer {
                         let app = app.clone();
                         let db = state.db.clone();
                         tokio::spawn(async move {
+                            // The process on the other end, looked up once, when a
+                            // tunnel to a Claude host or a request carrying a login
+                            // needs it.
+                            let client = std::sync::Arc::new(super::login_holder::Client::new(
+                                remote_addr,
+                                stream.local_addr().ok(),
+                            ));
                             // Claude Code's own traffic, sent through HTTPS_PROXY
                             // while it is routed; only from this machine.
                             let mut first = [0u8; 8];
@@ -148,7 +155,7 @@ impl ProxyServer {
                                 && matches!(stream.peek(&mut first).await, Ok(8))
                                 && super::connect_tunnel::is_connect(&first)
                             {
-                                super::connect_tunnel::serve(stream, db).await;
+                                super::connect_tunnel::serve(stream, db, client).await;
                                 return;
                             }
                             // Peek raw TCP bytes to capture original header casing
@@ -175,9 +182,24 @@ impl ProxyServer {
                             let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                                 let mut router = app.clone();
                                 let cases = original_cases.clone();
+                                let db = db.clone();
+                                let client = client.clone();
                                 async move {
                                     // Convert hyper::body::Incoming to axum::body::Body, keeping extensions
                                     let (mut parts, body) = req.into_parts();
+
+                                    // A card's address, or the card a key names; a
+                                    // key that names no card is answered here.
+                                    if let Err(refused) = super::credential_route::admit(&db, &mut parts) {
+                                        return Ok::<_, std::convert::Infallible>(refused);
+                                    }
+                                    // The Claude login this process holds, for its tunnels.
+                                    super::login_holder::note_request(&db, &client, &parts.headers).await;
+                                    // The rest of a card's provider API, passed on as it came.
+                                    if let Some(api) = parts.extensions.remove::<super::card_api::CardApi>() {
+                                        let body = axum::body::Body::new(body);
+                                        return Ok(super::card_api::serve(&db, api, parts, body).await);
+                                    }
 
                                     // Insert our own header case map alongside hyper's internal one
                                     parts.extensions.insert(cases);

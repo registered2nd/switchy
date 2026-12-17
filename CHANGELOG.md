@@ -8,6 +8,93 @@ structure) are tracked separately in `CHANGELOG_INTERNAL.md`.
 
 ## [Unreleased]
 
+## [1.0.52] — 2026-12-17 — Each request leaves as the account it carries
+
+Windows installer: download `Switchy_1.0.52_x64-setup.exe` (or the `.msi`) below and run it. The installer isn't code-signed, so Windows SmartScreen asks you to confirm: choose More info, then Run anyway.
+
+macOS (Apple Silicon): download `Switchy_1.0.52_aarch64.dmg` below, open it and drag Switchy into Applications. The app isn't signed, so macOS blocks the first launch: right-click Switchy in Applications and choose Open, or run `xattr -dr com.apple.quarantine /Applications/Switchy.app`.
+
+### Added
+
+- **Each card has a local address of its own.**
+  `http://127.0.0.1:15721/card/<card id>` as a base URL is served by
+  that card alone, with its own credential and through its own route,
+  whatever key the request carries, and the app stays on its account.
+  The id can be cut to its first 8 or more characters. A card with a
+  key also passes the rest of its provider's API through with that key:
+  Gemini's Files API (uploads of any size, reads, deletes), model lists,
+  token counts. Scripts and tests address a card this way and carry no
+  key.
+- **Login alerts.** A Codex or Claude login the provider refuses, a
+  Claude login within a day of its deadline, and a request carrying a
+  key no card holds run a command you choose (`set_login_alert_command`
+  on the control routes) with one line naming the card, the account, the
+  reason and how to sign it in again. Each event alerts once per run and
+  is always written to the log.
+- **An account at its limit is read again every eight hours.** While
+  rotation is on, a pooled Claude or Codex account at its limit has its
+  usage read again every eight hours, on its own login and route, so a
+  reset made early (on claude.ai, or the provider's own) is noticed and
+  the account serves again. The read sends no model request and spends
+  no quota.
+
+### Changed
+
+- **A model request leaves as the card whose credential it carries.** A
+  request carrying a card's key is served by that card, through its
+  route, and the app stays on its account. A request carrying a key that
+  is no card's is refused (403 `credential_matches_no_card`) instead of
+  being sent on. Requests with no key, or with Switchy's own placeholder
+  or a sign-in login, go to the pool as before. A card's usage read
+  leaves through the card's own route too.
+- **No request goes to a pooled account at its switch-away limit.**
+  While the pool rotates an app's accounts, a request goes only to
+  accounts below their limit for its model. With every account there,
+  Switchy answers 429 itself, sends nothing upstream and gives the
+  soonest reset (Claude gets a rate limit error, Codex its usage limit
+  error), instead of running the accounts to 100 %.
+- **A subscription account with room serves before a relay.** Relay and
+  API-key cards now rank behind every Claude or ChatGPT sign-in account
+  below its limit, so a relay no longer takes over while an Official
+  account still has room.
+- **A request for a model the account is out of moves; the app stays.**
+  When the app's account is at its limit for one model only (such as
+  Fable's week), that request is served by another account and the app
+  stays where it is, so requests for other models keep their account and
+  Claude no longer switches back and forth on each Fable request.
+- **Claude Code's tunnels leave by the login they carry.** Only Claude's
+  own hosts take the Claude card's proxy through Claude Code's tunnels;
+  git, npm, curl and the other programs Claude Code starts take the
+  route they would with no account proxy. After a switch, a running
+  Claude Code keeps sending the previous account's login on its calls
+  outside the API until its next turn; those calls now leave through the
+  exit of the account whose login they carry, on Windows and in WSL,
+  instead of the new account's exit.
+- **SOCKS5 proxies get host names.** A `socks5://` proxy is handed the
+  host name to resolve, not an address resolved on this machine.
+
+### Fixed
+
+- **A Claude card whose login lapsed is passed over.** When Anthropic
+  refused a card's renewal, Switchy kept serving from it and every
+  pooled Claude session stopped on "Login reached its time limit". A
+  card whose login is refused or past its deadline now goes behind every
+  other account until it is signed in again, and Claude moves off it at
+  once, before Claude Code tries to renew the dead login.
+- **Quota readings survive a restart.** After a restart the pool held no
+  readings, so accounts at 100 % looked fresh and were sent requests. It
+  now starts from the last readings it kept, before serving anything.
+- **A relay out of balance is held at its limit.** A Claude relay that
+  refuses requests for a used-up balance used to stay in use. Claude now
+  moves on at the first such refusal, and the relay is held at its limit
+  until its balance reads above zero again.
+- **A reset is noticed when it happens.** Codex turns over the WebSocket
+  and a card's usage read now update the pool's readings, so an account
+  whose week was reset early serves again instead of being refused as
+  spent. A reset of an account's week also clears the per-model windows
+  that end with it, such as Fable's, which used to stay at their limit
+  until the old week's end.
+
 ## [1.0.51] — 2026-11-20 — Each Claude login has one renewer
 
 Windows installer: download `Switchy_1.0.51_x64-setup.exe` (or the `.msi`) below and run it. The installer isn't code-signed, so Windows SmartScreen asks you to confirm: choose More info, then Run anyway.

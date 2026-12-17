@@ -286,6 +286,9 @@ pub(crate) fn build_client_for_route(
             ));
         }
 
+        // A SOCKS5 proxy is given the host name and looks it up itself, so no
+        // model host's name is resolved on this machine.
+        let url = &names_to_socks5(url);
         let proxy = reqwest::Proxy::all(url)
             .map_err(|e| format!("Invalid proxy URL '{}': {}", mask_url(url), e))?;
         builder = builder.proxy(proxy);
@@ -301,6 +304,15 @@ pub(crate) fn build_client_for_route(
     builder
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
+}
+
+/// `socks5://` as `socks5h://`: reqwest resolves a `socks5://` target on this
+/// machine and hands the proxy an address; `socks5h://` hands it the name.
+fn names_to_socks5(url: &str) -> String {
+    match url.strip_prefix("socks5://") {
+        Some(rest) => format!("socks5h://{rest}"),
+        None => url.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -700,6 +712,47 @@ mod tests {
     fn test_build_client_with_socks5_proxy() {
         let result = build_client(Some("socks5://127.0.0.1:1080"));
         assert!(result.is_ok());
+    }
+
+    /// A card's SOCKS5 proxy is asked for the model host by name: the house
+    /// DNS gives no answer for model hosts, and the name never needs one here.
+    #[tokio::test]
+    async fn a_socks5_proxy_is_given_the_host_name() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("socks5://{}", listener.local_addr().unwrap());
+        let asked = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut hello = [0u8; 2];
+            socket.read_exact(&mut hello).await.unwrap();
+            let mut methods = vec![0u8; hello[1] as usize];
+            socket.read_exact(&mut methods).await.unwrap();
+            socket.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut head = [0u8; 4];
+            socket.read_exact(&mut head).await.unwrap();
+            let target = match head[3] {
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    socket.read_exact(&mut len).await.unwrap();
+                    let mut name = vec![0u8; len[0] as usize];
+                    socket.read_exact(&mut name).await.unwrap();
+                    format!("name {}", String::from_utf8_lossy(&name))
+                }
+                other => format!("address type {other}"),
+            };
+            // Refuse the connection; only the request matters.
+            let _ = socket
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            target
+        });
+        let client = build_client(Some(&proxy)).expect("client");
+        let _ = client
+            .get("http://model-host.invalid/v1/messages")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        assert_eq!(asked.await.unwrap(), "name model-host.invalid");
     }
 
     #[test]

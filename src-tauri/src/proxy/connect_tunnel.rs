@@ -2,10 +2,14 @@
 //!
 //! While Claude is routed, its settings carry `HTTPS_PROXY` pointing at the
 //! proxy's own port, so its sign-in, its own login renewals and its telemetry
-//! arrive here as `CONNECT host:port`. Each tunnel leaves through the current
-//! Claude account's own proxy, or the global proxy when it has none, the route
-//! its API requests take. When the account's proxy cannot be reached the
-//! tunnel is refused rather than opened directly.
+//! arrive here as `CONNECT host:port`, and so does everything its child
+//! processes send (git, npm, curl), which inherit the variable. A tunnel to a
+//! Claude host leaves through the own proxy of the Claude card whose login
+//! the process that opened it holds (`login_holder`), the current card's when
+//! that is not known, or the global proxy when the card has none; when the
+//! card's proxy cannot be reached it is refused rather than opened directly.
+//! A tunnel to any other host takes the route it would take with no account
+//! proxy: the global proxy, else directly.
 
 use std::sync::Arc;
 
@@ -13,18 +17,77 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::hyper_client::ProxyStream;
+use super::login_holder::{self, Client, ProcessKey};
 use super::outbound_route::OutboundRoute;
 use crate::app_config::AppType;
 use crate::database::Database;
 
 const MAX_HEAD: usize = 8192;
 
+/// Anthropic's domains, each with all its subdomains: the domains Claude Code
+/// itself treats as Anthropic's own. They carry its API, MCP proxy, sign-in and
+/// renewals, updates, connectors (`*.mcp.claude.com`), its bridge
+/// (`bridge.claudeusercontent.com`) and its MCP sandbox
+/// (`sandbox.claudemcpcontent.com`).
+const CLAUDE_DOMAINS: [&str; 12] = [
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "claudeusercontent.com",
+    "claudemcpcontent.com",
+    "clau.de",
+    "claude.app",
+    "claude.dev",
+    "claude.site",
+    "claude-staging.ai",
+    "anthropic.dev",
+    "ant.dev",
+];
+
+/// Hosts outside Anthropic's domains that Claude Code calls for Anthropic: its
+/// Datadog log intake and error tracking, and Anthropic's bucket holding its
+/// plugin catalog (`storage.googleapis.com/claude-code-dist-…`). A tunnel shows
+/// only the host, so other traffic to these hosts takes the card's route too.
+const CLAUDE_HOSTS: [&str; 3] = [
+    "http-intake.logs.us5.datadoghq.com",
+    "browser-intake-us5-datadoghq.com",
+    "storage.googleapis.com",
+];
+
+/// Whether a tunnel to `host` takes the current Claude account's route.
+fn is_claude_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    CLAUDE_HOSTS.contains(&host.as_str())
+        || CLAUDE_DOMAINS.iter().any(|domain| {
+            host == *domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|rest| rest.ends_with('.'))
+        })
+}
+
+/// The route a tunnel to `host` from `process` takes: a Claude host takes the
+/// route of the card whose login the process holds, else the current card's;
+/// any other host the one it would take with no account proxy. Also names the
+/// card whose route it is when that is not the current card.
+async fn route_for(
+    db: &Arc<Database>,
+    host: &str,
+    process: Option<ProcessKey>,
+) -> Result<(OutboundRoute, Option<String>), String> {
+    if is_claude_host(host) {
+        claude_route(db, process).await
+    } else {
+        crate::proxy::http_client::resolve_route(None).map(|route| (route, None))
+    }
+}
+
 /// Whether the first bytes of a connection open a `CONNECT` request.
 pub fn is_connect(peeked: &[u8]) -> bool {
     peeked.starts_with(b"CONNECT ")
 }
 
-pub async fn serve(mut client: TcpStream, db: Arc<Database>) {
+pub async fn serve(mut client: TcpStream, db: Arc<Database>, opener: Arc<Client>) {
     let (target, leftover) = match read_target(&mut client).await {
         Ok(v) => v,
         Err(e) => {
@@ -33,7 +96,17 @@ pub async fn serve(mut client: TcpStream, db: Arc<Database>) {
             return;
         }
     };
-    let route = match current_claude_route(&db).await {
+    let host = target_host(&target).to_string();
+    // Only a tunnel to a Claude host needs the process that opened it.
+    let process = if is_claude_host(&host) {
+        opener.process().await
+    } else {
+        None
+    };
+    // A process seen to hold another card's login from here on has this
+    // tunnel checked at once, before it sends that login through it.
+    let mut holders = login_holder::watch_changes();
+    let (route, held) = match route_for(&db, &host, process).await {
         Ok(route) => route,
         Err(e) => {
             log::warn!("[connect_tunnel] outbound route refused: {e}");
@@ -55,7 +128,12 @@ pub async fn serve(mut client: TcpStream, db: Arc<Database>) {
                 return;
             }
         };
-    log::info!("[connect_tunnel] {target} via {label}");
+    match (&held, process) {
+        (Some(card), Some(process)) => log::info!(
+            "[connect_tunnel] {target} via {label}: {process} holds the login of card {card}, not the current card's"
+        ),
+        _ => log::info!("[connect_tunnel] {target} via {label}"),
+    }
 
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -75,26 +153,41 @@ pub async fn serve(mut client: TcpStream, db: Arc<Database>) {
     loop {
         tokio::select! {
             _ = &mut transfer => break,
-            _ = check.tick() => {
-                if !current_claude_route(&db).await.is_ok_and(|route| route.cache_key() == opened_route) {
-                    log::info!("[connect_tunnel] {target}: outbound route changed or unavailable; closing tunnel");
-                    break;
-                }
-            }
+            _ = check.tick() => {}
+            _ = holders.changed() => {}
+        }
+        if !route_for(&db, &host, process)
+            .await
+            .is_ok_and(|(route, _)| route.cache_key() == opened_route)
+        {
+            log::info!(
+                "[connect_tunnel] {target}: outbound route changed or unavailable; closing tunnel"
+            );
+            break;
         }
     }
 }
 
-/// The route of the current Claude account: its own proxy when it has one,
-/// otherwise the global proxy, otherwise none.
-async fn current_claude_route(db: &Arc<Database>) -> Result<OutboundRoute, String> {
-    let id = crate::settings::get_effective_current_provider(db, &AppType::Claude)
+/// The route of the Claude card whose login `process` holds, else of the
+/// current card: its own proxy when it has one, otherwise the global proxy,
+/// otherwise none. Names the held card when it is not the current one.
+async fn claude_route(
+    db: &Arc<Database>,
+    process: Option<ProcessKey>,
+) -> Result<(OutboundRoute, Option<String>), String> {
+    let current = crate::settings::get_effective_current_provider(db, &AppType::Claude)
         .map_err(|e| e.to_string())?;
-    let provider = match id {
-        Some(id) => db
+    let held = process
+        .and_then(|process| login_holder::held_card(db, process))
+        .filter(|card| current.as_ref() != Some(card))
+        .and_then(|card| db.get_provider_by_id(&card, "claude").ok().flatten());
+    let held_id = held.as_ref().map(|card| card.id.clone());
+    let provider = match (held, current) {
+        (Some(card), _) => Some(card),
+        (None, Some(id)) => db
             .get_provider_by_id(&id, "claude")
             .map_err(|e| e.to_string())?,
-        None => None,
+        (None, None) => None,
     };
     let config = provider
         .as_ref()
@@ -110,7 +203,7 @@ async fn current_claude_route(db: &Arc<Database>) -> Result<OutboundRoute, Strin
         )
         .await;
     }
-    crate::proxy::http_client::resolve_route(config)
+    crate::proxy::http_client::resolve_route(config).map(|route| (route, held_id))
 }
 
 /// Reads the request head and returns `host:port` plus any bytes after it.
@@ -146,9 +239,15 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
+/// The host of a `host:port` target, without the brackets of an IPv6 address.
+fn target_host(target: &str) -> &str {
+    let host = target.rsplit_once(':').map_or(target, |(host, _)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
 async fn open(target: &str, route: &OutboundRoute) -> Result<ProxyStream, String> {
-    let (target_host, target_port) = target.rsplit_once(':').ok_or("target without a port")?;
-    let target_host = target_host.trim_start_matches('[').trim_end_matches(']');
+    let (_, target_port) = target.rsplit_once(':').ok_or("target without a port")?;
+    let target_host = target_host(target);
     let target_port = target_port.parse::<u16>().map_err(|_| "bad target port")?;
     let OutboundRoute::Proxy(route) = route else {
         return super::outbound_route::connect_direct(target_host, target_port, route)
@@ -268,6 +367,245 @@ mod tests {
     fn finds_the_end_of_the_head() {
         assert_eq!(find_head_end(b"CONNECT a:1 HTTP/1.1\r\n\r\nxy"), Some(24));
         assert_eq!(find_head_end(b"CONNECT a:1 HTTP/1.1\r\n"), None);
+    }
+
+    #[test]
+    fn takes_the_host_of_a_target() {
+        assert_eq!(target_host("api.anthropic.com:443"), "api.anthropic.com");
+        assert_eq!(target_host("[::1]:443"), "::1");
+    }
+
+    #[test]
+    fn claude_hosts_are_anthropics_domains_and_claude_codes_own_hosts() {
+        for host in [
+            // Every Claude host tunnelled in switchy.log and switchy.prev.log.
+            "api.anthropic.com",
+            "mcp-proxy.anthropic.com",
+            "downloads.claude.ai",
+            "platform.claude.com",
+            "http-intake.logs.us5.datadoghq.com",
+            // Claude hosts the logs have not shown yet.
+            "anthropic.com",
+            "claude.ai",
+            "claude.com",
+            "statsig.anthropic.com",
+            "microsoft365.mcp.claude.com",
+            "bridge.claudeusercontent.com",
+            "sandbox.claudemcpcontent.com",
+            "browser-intake-us5-datadoghq.com",
+            "storage.googleapis.com",
+            "clau.de",
+            "API.Anthropic.COM.",
+        ] {
+            assert!(is_claude_host(host), "{host} should take the card's route");
+        }
+        for host in [
+            // Agents' traffic tunnelled in the same logs.
+            "github.com",
+            "raw.githubusercontent.com",
+            "registry.npmjs.org",
+            "pypi.org",
+            "console.vast.ai",
+            "api.definite.app",
+            "agentboard.cc",
+            "mcp.figma.com",
+            "huggingface.co",
+            "ip.net.coffee",
+            "scamalytics.com",
+            "proxycheck.io",
+            "ipinfo.io",
+            "api.ip2location.io",
+            "chatgpt.com",
+            "api.openai.com",
+            "www.googleapis.com",
+            "oauth2.googleapis.com",
+            "192.168.160.154",
+            // Look-alikes.
+            "notanthropic.com",
+            "myclaude.ai",
+            "anthropic.com.example.net",
+            "claude.ai.example.com",
+            "api.datadoghq.com",
+            "http-intake.logs.datadoghq.com",
+            "googleapis.com",
+            "",
+        ] {
+            assert!(!is_claude_host(host), "{host} should take the normal route");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_claude_hosts_take_the_card_proxy() {
+        use crate::provider::{Provider, ProviderMeta, ProviderProxyConfig};
+        let home = tempfile::TempDir::new().expect("temp home");
+        let previous_home = std::env::var_os(crate::paths::ENV_TEST_HOME);
+        std::env::set_var(crate::paths::ENV_TEST_HOME, home.path());
+        crate::settings::reload_settings().expect("reload settings");
+
+        let db = Arc::new(Database::memory().expect("db"));
+        let config = ProviderProxyConfig {
+            enabled: true,
+            proxy_type: Some("socks5".into()),
+            proxy_host: Some("192.0.2.10".into()),
+            proxy_port: Some(1080),
+            proxy_username: None,
+            proxy_password: None,
+        };
+        let card_route = crate::proxy::http_client::effective_proxy_url(Some(&config))
+            .expect("card proxy")
+            .expect("card proxy set");
+        let mut card = Provider::with_id(
+            "tunnel-card".into(),
+            "C".into(),
+            serde_json::json!({ "env": {} }),
+            None,
+        );
+        card.meta = Some(ProviderMeta {
+            proxy_config: Some(config),
+            ..Default::default()
+        });
+        db.save_provider("claude", &card).expect("save card");
+        db.set_current_provider("claude", "tunnel-card")
+            .expect("set current card");
+
+        for host in [
+            "api.anthropic.com",
+            "platform.claude.com",
+            "downloads.claude.ai",
+            "mcp-proxy.anthropic.com",
+            "http-intake.logs.us5.datadoghq.com",
+        ] {
+            let (route, _) = route_for(&db, host, None).await.expect("card route");
+            assert_eq!(route.cache_key(), card_route, "{host}");
+        }
+        let normal = crate::proxy::http_client::resolve_route(None)
+            .map(|route| route.cache_key())
+            .ok();
+        for host in [
+            "github.com",
+            "registry.npmjs.org",
+            "ipinfo.io",
+            "192.168.160.154",
+        ] {
+            let route = route_for(&db, host, None)
+                .await
+                .map(|(route, _)| route.cache_key())
+                .ok();
+            assert_ne!(route.as_deref(), Some(card_route.as_str()), "{host}");
+            assert_eq!(route, normal, "{host}");
+        }
+
+        match previous_home {
+            Some(value) => std::env::set_var(crate::paths::ENV_TEST_HOME, value),
+            None => std::env::remove_var(crate::paths::ENV_TEST_HOME),
+        }
+        crate::settings::reload_settings().expect("reload settings");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_tunnel_takes_the_route_of_the_card_whose_login_its_process_holds() {
+        use crate::provider::{
+            CapturedClaudeAccountMeta, Provider, ProviderMeta, ProviderProxyConfig,
+        };
+        let home = tempfile::TempDir::new().expect("temp home");
+        let previous_home = std::env::var_os(crate::paths::ENV_TEST_HOME);
+        std::env::set_var(crate::paths::ENV_TEST_HOME, home.path());
+        crate::settings::reload_settings().expect("reload settings");
+        login_holder::forget_all();
+
+        let db = Arc::new(Database::memory().expect("db"));
+        let later = chrono::Utc::now().timestamp_millis() + 8 * 60 * 60 * 1000;
+        let mut routes = std::collections::HashMap::new();
+        for (id, port) in [("card-x", 1081u16), ("card-y", 1082u16)] {
+            let config = ProviderProxyConfig {
+                enabled: true,
+                proxy_type: Some("socks5".into()),
+                proxy_host: Some("192.0.2.10".into()),
+                proxy_port: Some(port),
+                proxy_username: None,
+                proxy_password: None,
+            };
+            routes.insert(
+                id,
+                crate::proxy::http_client::effective_proxy_url(Some(&config))
+                    .expect("card proxy")
+                    .expect("card proxy set"),
+            );
+            let mut card =
+                Provider::with_id(id.into(), id.into(), serde_json::json!({ "env": {} }), None);
+            card.category = Some("official".into());
+            card.meta = Some(ProviderMeta {
+                proxy_config: Some(config),
+                captured_claude_account: Some(CapturedClaudeAccountMeta {
+                    account_uuid: format!("uuid-{id}"),
+                    email_address: format!("{id}@example.invalid"),
+                    captured_at: 1,
+                }),
+                ..Default::default()
+            });
+            db.save_provider("claude", &card).expect("save card");
+            let path = crate::services::claude_account::paths::snapshot_credentials_path(id);
+            std::fs::create_dir_all(path.parent().unwrap()).expect("snapshot dir");
+            let login = serde_json::json!({ "claudeAiOauth": {
+                "accessToken": format!("sk-ant-oat01-{id}"), "refreshToken": "r", "expiresAt": later } });
+            std::fs::write(path, login.to_string()).expect("store login");
+        }
+        // The switch has made Y current; the session still holds X's login.
+        db.set_current_provider("claude", "card-y")
+            .expect("set current card");
+        let session = ProcessKey {
+            pid: 9001,
+            started_ms: 1,
+            claude_code: true,
+            in_wsl: false,
+        };
+        login_holder::note_login_for_test(&db, session, "sk-ant-oat01-card-x");
+
+        for host in ["api.anthropic.com", "platform.claude.com"] {
+            let (route, held) = route_for(&db, host, Some(session)).await.expect("route");
+            assert_eq!(route.cache_key(), routes["card-x"], "{host}");
+            assert_eq!(held.as_deref(), Some("card-x"));
+        }
+        // Other hosts, and a process whose login is not known, are as before.
+        let (route, held) = route_for(&db, "github.com", Some(session))
+            .await
+            .expect("route");
+        assert_ne!(route.cache_key(), routes["card-x"]);
+        assert_eq!(held, None);
+        let stranger = ProcessKey {
+            pid: 9002,
+            started_ms: 1,
+            claude_code: true,
+            in_wsl: false,
+        };
+        let (route, held) = route_for(&db, "api.anthropic.com", Some(stranger))
+            .await
+            .expect("route");
+        assert_eq!(route.cache_key(), routes["card-y"]);
+        assert_eq!(held, None);
+        let (route, _) = route_for(&db, "api.anthropic.com", None)
+            .await
+            .expect("route");
+        assert_eq!(route.cache_key(), routes["card-y"]);
+
+        // Its next model request carries Y's login: its tunnels follow.
+        let changes = login_holder::watch_changes();
+        login_holder::note_login_for_test(&db, session, "sk-ant-oat01-card-y");
+        assert!(changes.has_changed().unwrap());
+        let (route, held) = route_for(&db, "api.anthropic.com", Some(session))
+            .await
+            .expect("route");
+        assert_eq!(route.cache_key(), routes["card-y"]);
+        assert_eq!(held, None);
+
+        login_holder::forget_all();
+        match previous_home {
+            Some(value) => std::env::set_var(crate::paths::ENV_TEST_HOME, value),
+            None => std::env::remove_var(crate::paths::ENV_TEST_HOME),
+        }
+        crate::settings::reload_settings().expect("reload settings");
     }
 
     #[tokio::test]

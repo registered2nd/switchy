@@ -315,6 +315,17 @@ pub struct AccountQuota {
     pub limited_until: Option<i64>,
     /// Model-scoped windows upstream refused, by window name; unix seconds.
     pub scoped_limited_until: HashMap<String, i64>,
+    /// Set when a relay refused the account a request because the balance
+    /// behind its key is used up; unix seconds. It holds the account at its
+    /// limit, with no end of its own, until its balance reads above zero
+    /// (`quota_recheck`).
+    pub out_of_balance_since: Option<i64>,
+    /// The balance read right after that refusal, in dollars, when it could be
+    /// read. A relay that refuses a request costing more than is left (new-api's
+    /// pre-charge) is still above zero; the account serves again once its
+    /// balance is above this too.
+    #[serde(skip)]
+    balance_at_refusal: Option<f64>,
     /// When a usage reset was last taken, by window name and length; unix
     /// seconds.
     #[serde(skip)]
@@ -327,34 +338,51 @@ static QUOTAS: Lazy<RwLock<HashMap<String, AccountQuota>>> =
 /// For each model, the model-scoped windows its responses carry. Anthropic
 /// reports only the windows that apply to the model that answered (a Fable
 /// response carries `7d_oi`, an Opus one does not), so this is learned from
-/// responses rather than known in advance.
+/// responses rather than known in advance, and kept in the settings table
+/// under `MODEL_SCOPES_KEY` for the next run.
 static MODEL_SCOPES: Lazy<RwLock<HashMap<String, Vec<String>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
+
+const MODEL_SCOPES_KEY: &str = "account_pool_model_scopes";
 
 /// Stores the windows a response reported for the account that served it.
 /// Account-wide windows replace the previous ones; a model-scoped window
 /// replaces only its own earlier reading, since a response for another model
-/// does not carry it. `model` is the model the response answered, when known.
+/// does not carry it, until a reset of the account-wide window it runs with
+/// (`end_model_windows`). `model` is the model the response answered, when
+/// known.
 pub fn record_windows(provider_id: &str, model: Option<&str>, mut windows: Vec<QuotaWindow>) {
     if let Some(model) = model {
-        let scoped = windows
+        let scoped: Vec<String> = windows
             .iter()
             .filter_map(|w| w.limit_name.clone())
             .collect();
-        MODEL_SCOPES
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(model.to_string(), scoped);
+        let changed = {
+            let mut scopes = MODEL_SCOPES.write().unwrap_or_else(|e| e.into_inner());
+            scopes.insert(model.to_string(), scoped.clone()).as_ref() != Some(&scoped)
+        };
+        if changed {
+            save_model_scopes();
+        }
     }
     let now = chrono::Utc::now().timestamp();
     let mut quotas = QUOTAS.write().unwrap_or_else(|e| e.into_inner());
     let entry = quotas.entry(provider_id.to_string()).or_default();
-    ignore_late_answers(provider_id, entry, &mut windows, now);
+    let reset = ignore_late_answers(provider_id, entry, &mut windows, now);
     let changed = if QUOTA_HISTORY.get().is_some() {
-        changed_readings(&entry.windows, &windows)
+        let mut changed = changed_readings(&entry.windows, &windows);
+        // A model's window read with the reset is kept with it, so that after
+        // a restart it is not taken for a reading from before the reset.
+        for w in windows.iter().filter(|w| runs_with(w, &reset)) {
+            if !changed.contains(w) {
+                changed.push(w.clone());
+            }
+        }
+        changed
     } else {
         Vec::new()
     };
+    end_model_windows(provider_id, entry, &reset, &windows);
     merge_windows(entry, windows);
     entry.observed_at = now;
     entry.limited_until = None;
@@ -398,21 +426,26 @@ const LATE_ANSWER_SECS: i64 = 600;
 /// turn. A reading further below is a reset the provider granted and is taken
 /// at once; for `LATE_ANSWER_SECS` after it, a reading as far above the
 /// stored one is an answer from before the reset, and the stored one stands.
+/// A reset can also start a new window before the stored one ends (`moved_window`).
+/// Returns the stored windows a reset in this reading ended.
 fn ignore_late_answers(
     provider_id: &str,
     stored: &mut AccountQuota,
     windows: &mut [QuotaWindow],
     now: i64,
-) {
+) -> Vec<QuotaWindow> {
+    let mut reset = Vec::new();
     for new in windows.iter_mut().filter(|w| w.reset_at.is_some()) {
-        let Some(old) = stored
+        let Some(stored_window) = stored
             .windows
             .iter()
             .find(|old| same_window(old, new))
-            .map(|old| old.used_percent)
+            .cloned()
         else {
+            reset.extend(moved_window(provider_id, stored, new, now));
             continue;
         };
+        let old = stored_window.used_percent;
         let key = (new.limit_name.clone(), new.window_minutes);
         if new.used_percent < old - LATE_ANSWER_MAX_DROP {
             log::info!(
@@ -422,6 +455,7 @@ fn ignore_late_answers(
                 new.used_percent
             );
             stored.usage_reset_at.insert(key, now);
+            reset.push(stored_window);
         } else if new.used_percent < old
             || (new.used_percent > old + LATE_ANSWER_MAX_DROP
                 && stored
@@ -432,15 +466,235 @@ fn ignore_late_answers(
             new.used_percent = old;
         }
     }
+    reset
+}
+
+/// A reading of a window whose stored reading, of the same name and length,
+/// names a reset more than `SAME_RESET_SECS` away that has not yet come. One
+/// that ends later and reads lower is a reset that started a new window:
+/// OpenAI's banked reset starts a fresh week at once (from near 100 % of a
+/// week ending in two days to 0 % of one ending a week later). It is taken,
+/// as any reading of another window is, and for
+/// `LATE_ANSWER_SECS` after it a reading of the window that ended sooner is an
+/// answer from before the reset, and the stored one stands. Returns the stored
+/// window such a reset ended.
+fn moved_window(
+    provider_id: &str,
+    stored: &mut AccountQuota,
+    new: &mut QuotaWindow,
+    now: i64,
+) -> Option<QuotaWindow> {
+    let old = stored
+        .windows
+        .iter()
+        .find(|old| {
+            old.limit_name == new.limit_name
+                && old.window_minutes == new.window_minutes
+                && old.reset_at.is_some_and(|reset| reset > now)
+        })
+        .cloned()?;
+    let (Some(old_reset), Some(new_reset)) = (old.reset_at, new.reset_at) else {
+        return None;
+    };
+    let key = (new.limit_name.clone(), new.window_minutes);
+    if new_reset > old_reset {
+        if new.used_percent < old.used_percent {
+            log::info!(
+                "[account_pool] provider={provider_id}: {} {}-minute window fell from {:.0}% to {:.0}% and its reset moved from {old_reset} to {new_reset} before it came; taking it as a usage reset",
+                new.limit_name.as_deref().unwrap_or("account-wide"),
+                new.window_minutes,
+                old.used_percent,
+                new.used_percent
+            );
+            stored.usage_reset_at.insert(key, now);
+            return Some(old);
+        }
+    } else if stored
+        .usage_reset_at
+        .get(&key)
+        .is_some_and(|at| now - at < LATE_ANSWER_SECS)
+    {
+        *new = old;
+    }
+    None
+}
+
+/// Whether `window` is a model's window that runs with one of the account-wide
+/// windows `reset` holds: the same length, ending within `SAME_RESET_SECS` of
+/// it. Fable's week (`7d_oi`) ends with the account's week.
+fn runs_with(window: &QuotaWindow, reset: &[QuotaWindow]) -> bool {
+    window.limit_name.is_some()
+        && reset.iter().any(|account_wide| {
+            account_wide.limit_name.is_none()
+                && account_wide.window_minutes == window.window_minutes
+                && ends_together(account_wide.reset_at, window.reset_at)
+        })
+}
+
+fn ends_together(a: Option<i64>, b: Option<i64>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if (a - b).abs() <= SAME_RESET_SECS)
+}
+
+/// A reset of an account-wide window resets each model's window that runs with
+/// it. Every reset of a running Claude week read so far took Fable's week to
+/// 0 % with it, ending where it did: a Fable reset on claude.ai lowers the
+/// week by Fable's share, and a full one takes it to 0 %.
+/// Anthropic's usage answer carries no model's window, and no request for a
+/// model goes to an account at its limit for that model, so without this an
+/// account held for Fable stays held until Fable's recorded reset. Each stored
+/// window and refusal of a model that runs with a window `reset` holds, and
+/// that `reading` does not carry, is dropped: the account is no longer at its
+/// limit for that model, and the model's next answer reads its window again.
+fn end_model_windows(
+    provider_id: &str,
+    stored: &mut AccountQuota,
+    reset: &[QuotaWindow],
+    reading: &[QuotaWindow],
+) {
+    if reset.is_empty() {
+        return;
+    }
+    let carried = |name: &str| {
+        reading
+            .iter()
+            .any(|w| w.limit_name.as_deref() == Some(name))
+    };
+    let mut ended = Vec::new();
+    stored.windows.retain(|w| {
+        let ends = runs_with(w, reset) && !w.limit_name.as_deref().is_some_and(carried);
+        if ends {
+            ended.push(w.clone());
+        }
+        !ends
+    });
+    for w in ended {
+        let name = w.limit_name.unwrap_or_default();
+        stored.scoped_limited_until.remove(&name);
+        log::info!(
+            "[account_pool] provider={provider_id}: its {name} {}-minute window ends with the account-wide one just reset; dropping its {:.0}% reading until an answer carries it again",
+            w.window_minutes,
+            w.used_percent
+        );
+    }
 }
 
 /// Where readings are kept; set once the database is open.
 static QUOTA_HISTORY: std::sync::OnceLock<std::sync::Arc<crate::database::Database>> =
     std::sync::OnceLock::new();
 
-/// Starts keeping each account's quota readings in the database.
+/// Starts keeping each account's quota readings in the database, after taking
+/// back the ones kept by the last run (`restore_readings`). Called at launch,
+/// before the proxy serves a request.
 pub fn keep_quota_history(db: std::sync::Arc<crate::database::Database>) {
+    restore_readings(&db, chrono::Utc::now().timestamp());
     let _ = QUOTA_HISTORY.set(db);
+}
+
+/// Takes back the last reading of each account's windows that have not reset
+/// by `now`, and which model-scoped windows each model's answers carry.
+/// Without them a run starts knowing nothing, and an account at its limit
+/// looks fresh until a request sent to it says otherwise. A model's window
+/// whose account-wide window was reset after it was read is not taken back,
+/// as the reset dropped it (`end_model_windows`). An account that already
+/// holds a reading keeps it, as does a model already learned.
+fn restore_readings(db: &Database, now: i64) {
+    match db.last_quota_readings(now) {
+        Ok(readings) => {
+            let drops = db
+                .account_wide_drops(now - SAME_RESET_SECS)
+                .unwrap_or_else(|e| {
+                    log::warn!("[account_pool] could not read the quota readings' resets: {e}");
+                    Vec::new()
+                });
+            let mut restored: HashMap<String, AccountQuota> = HashMap::new();
+            let mut ended = 0;
+            for (provider_id, window, observed_at) in readings {
+                if reset_after(&provider_id, &window, observed_at, &drops) {
+                    ended += 1;
+                    continue;
+                }
+                let quota = restored.entry(provider_id).or_default();
+                quota.observed_at = quota.observed_at.max(observed_at);
+                quota.windows.push(window);
+            }
+            let accounts = restored.len();
+            let mut quotas = QUOTAS.write().unwrap_or_else(|e| e.into_inner());
+            for (provider_id, mut quota) in restored {
+                sort_windows(&mut quota.windows);
+                quotas.entry(provider_id).or_insert(quota);
+            }
+            log::info!(
+                "[account_pool] took back the last quota readings of {accounts} accounts, leaving out {ended} model windows a later reset ended"
+            );
+        }
+        Err(e) => log::warn!("[account_pool] could not read the last quota readings: {e}"),
+    }
+    let saved: HashMap<String, Vec<String>> = db
+        .get_setting(MODEL_SCOPES_KEY)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    let mut scopes = MODEL_SCOPES.write().unwrap_or_else(|e| e.into_inner());
+    for (model, names) in saved {
+        scopes.entry(model).or_insert(names);
+    }
+}
+
+/// Whether `window`, a reading of `provider_id`'s kept at `observed_at`, is a
+/// model's window that a reset of the account-wide window it runs with, read
+/// after it, ended. `drops` are the account's kept account-wide readings lower
+/// than the one kept before them (`Database::account_wide_drops`).
+fn reset_after(
+    provider_id: &str,
+    window: &QuotaWindow,
+    observed_at: i64,
+    drops: &[(String, QuotaWindow, QuotaWindow, i64)],
+) -> bool {
+    drops.iter().any(|(id, before, after, read_at)| {
+        id == provider_id
+            && *read_at > observed_at
+            && runs_with(window, std::slice::from_ref(before))
+            && was_reset(before, after, *read_at)
+    })
+}
+
+/// Whether `after`, read at `read_at` and kept right after `before`, is a reset
+/// as `ignore_late_answers` takes one: more than `LATE_ANSWER_MAX_DROP` lower
+/// in the same window, or lower in a window ending later while `before`'s was
+/// still running.
+fn was_reset(before: &QuotaWindow, after: &QuotaWindow, read_at: i64) -> bool {
+    if same_window(before, after) {
+        return after.used_percent < before.used_percent - LATE_ANSWER_MAX_DROP;
+    }
+    matches!(
+        (before.reset_at, after.reset_at),
+        (Some(ended), Some(new)) if new > ended && ended > read_at
+    ) && after.used_percent < before.used_percent
+}
+
+/// One save of `MODEL_SCOPES` at a time, each of the map as it is when the
+/// save starts, so the last one saved is the latest.
+static MODEL_SCOPES_SAVE: Mutex<()> = Mutex::new(());
+
+fn save_model_scopes() {
+    let Some(db) = QUOTA_HISTORY.get() else {
+        return;
+    };
+    let _saving = MODEL_SCOPES_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let scopes = MODEL_SCOPES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let saved = serde_json::to_string(&scopes)
+        .map_err(|e| e.to_string())
+        .and_then(|json| {
+            db.set_setting(MODEL_SCOPES_KEY, &json)
+                .map_err(|e| e.to_string())
+        });
+    if let Err(e) = saved {
+        log::warn!("[account_pool] could not save which windows each model's answers carry: {e}");
+    }
 }
 
 /// The windows worth a history row: a whole-point change in the share used,
@@ -488,7 +742,12 @@ fn merge_windows(entry: &mut AccountQuota, windows: Vec<QuotaWindow>) {
         entry.scoped_limited_until.remove(name);
     }
     entry.windows.extend(windows);
-    entry.windows.sort_by(|a, b| {
+    sort_windows(&mut entry.windows);
+}
+
+/// Account-wide windows first, then model-scoped ones by name, each by length.
+fn sort_windows(windows: &mut [QuotaWindow]) {
+    windows.sort_by(|a, b| {
         (a.limit_name.is_some(), &a.limit_name, a.window_minutes).cmp(&(
             b.limit_name.is_some(),
             &b.limit_name,
@@ -536,10 +795,77 @@ pub fn record_scoped_limited_until(provider_id: &str, window: &str, until: i64) 
     );
 }
 
+/// Records that a relay refused `provider_id` a request because the balance
+/// behind its key is used up, so the account is held at its limit until its
+/// balance is back above zero. Returns whether it was not held already.
+pub fn record_out_of_balance(provider_id: &str, now: i64) -> bool {
+    let mut quotas = QUOTAS.write().unwrap_or_else(|e| e.into_inner());
+    let entry = quotas.entry(provider_id.to_string()).or_default();
+    if entry.out_of_balance_since.is_some() {
+        return false;
+    }
+    entry.out_of_balance_since = Some(now);
+    entry.balance_at_refusal = None;
+    log::info!(
+        "[account_pool] provider={provider_id} was refused for its balance; holding it at its limit until its balance is above zero"
+    );
+    true
+}
+
+/// Notes the balance `provider_id` held right after it was refused for it,
+/// in dollars.
+pub fn note_balance_at_refusal(provider_id: &str, balance: f64) {
+    let mut quotas = QUOTAS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = quotas
+        .get_mut(provider_id)
+        .filter(|q| q.out_of_balance_since.is_some())
+    {
+        entry.balance_at_refusal = Some(balance);
+    }
+}
+
+/// The accounts held for their balance: each with when it was refused and the
+/// balance read right after, if it could be read.
+pub fn held_for_balance() -> Vec<(String, i64, Option<f64>)> {
+    QUOTAS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(id, q)| Some((id.clone(), q.out_of_balance_since?, q.balance_at_refusal)))
+        .collect()
+}
+
+fn is_out_of_balance(provider_id: &str) -> bool {
+    QUOTAS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(provider_id)
+        .is_some_and(|q| q.out_of_balance_since.is_some())
+}
+
+/// Ends `provider_id`'s hold for its balance, `why` saying what ended it in
+/// the log. Returns whether it was held.
+pub fn clear_out_of_balance(provider_id: &str, why: &str) -> bool {
+    if !is_out_of_balance(provider_id) {
+        return false;
+    }
+    let mut quotas = QUOTAS.write().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = quotas.get_mut(provider_id) else {
+        return false;
+    };
+    if entry.out_of_balance_since.take().is_none() {
+        return false;
+    }
+    entry.balance_at_refusal = None;
+    log::info!("[account_pool] provider={provider_id} {why}; it serves again");
+    true
+}
+
 /// Whether the account should be passed over for a request for `model`:
-/// refused outright and not yet reset, an account-wide window at or past the
-/// threshold, or a window scoped to that model at or past it. Windows scoped
-/// to other models do not count. With no model, only account-wide ones do.
+/// refused outright and not yet reset, held for a balance used up, an
+/// account-wide window at or past the threshold, or a window scoped to that
+/// model at or past it. Windows scoped to other models do not count. With no
+/// model, only account-wide ones do.
 pub fn is_spent(provider_id: &str, model: Option<&str>, threshold_percent: u8, now: i64) -> bool {
     let quotas = QUOTAS.read().unwrap_or_else(|e| e.into_inner());
     let Some(quota) = quotas.get(provider_id) else {
@@ -552,6 +878,22 @@ pub fn is_spent(provider_id: &str, model: Option<&str>, threshold_percent: u8, n
         threshold_percent,
         now,
     )
+}
+
+/// Whether the account is passed over for some request: at its limit
+/// account-wide, or for one model, by that model's window or a refusal of it.
+pub fn is_spent_for_any_model(provider_id: &str, threshold_percent: u8, now: i64) -> bool {
+    let quotas = QUOTAS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(quota) = quotas.get(provider_id) else {
+        return false;
+    };
+    let scopes: Vec<String> = quota
+        .windows
+        .iter()
+        .filter_map(|w| w.limit_name.clone())
+        .chain(quota.scoped_limited_until.keys().cloned())
+        .collect();
+    quota_is_spent(quota, &scopes, threshold_percent, now)
 }
 
 /// The model-scoped windows that apply to `model`: the ones its responses
@@ -595,24 +937,90 @@ fn quota_is_spent(
     threshold_percent: u8,
     now: i64,
 ) -> bool {
-    if quota.limited_until.is_some_and(|until| until > now) {
-        return true;
-    }
-    if quota
-        .scoped_limited_until
+    limits_reached(quota, scopes, threshold_percent, now)
+        .next()
+        .is_some()
+}
+
+/// What holds the account at its limit for these scopes, as the time each
+/// ends: an outright refusal not yet reset, a refusal of a window that
+/// applies, a balance used up, or a window that applies at or past the
+/// threshold. `None` for a balance used up, which ends when the account is
+/// topped up, and for a window reading that names no reset.
+fn limits_reached<'a>(
+    quota: &'a AccountQuota,
+    scopes: &'a [String],
+    threshold_percent: u8,
+    now: i64,
+) -> impl Iterator<Item = Option<i64>> + 'a {
+    let refusals = quota
+        .limited_until
+        .into_iter()
+        .chain(
+            quota
+                .scoped_limited_until
+                .iter()
+                .filter(move |(name, _)| window_applies(name, scopes))
+                .map(|(_, until)| *until),
+        )
+        .filter(move |until| *until > now)
+        .map(Some);
+    let balance = quota.out_of_balance_since.map(|_| None);
+    let windows = quota
+        .windows
         .iter()
-        .any(|(name, until)| *until > now && window_applies(name, scopes))
-    {
-        return true;
-    }
-    quota.windows.iter().any(|w| {
-        w.limit_name
-            .as_deref()
-            .is_none_or(|name| window_applies(name, scopes))
-            && w.used_percent >= f64::from(threshold_percent)
-            // A window whose reset has passed is a stale reading of a fresh one.
-            && w.reset_at.is_none_or(|reset| reset > now)
-    })
+        .filter(move |w| {
+            w.limit_name
+                .as_deref()
+                .is_none_or(|name| window_applies(name, scopes))
+                && w.used_percent >= f64::from(threshold_percent)
+                // A window whose reset has passed is a stale reading of a fresh one.
+                && w.reset_at.is_none_or(|reset| reset > now)
+        })
+        .map(|w| w.reset_at);
+    refusals.chain(balance).chain(windows)
+}
+
+/// When an account at its limit for these scopes comes back below it: the
+/// latest end of what holds it there. `None` when it is not at its limit, or
+/// when something holding it names no end.
+fn back_below_limit_at(
+    quota: &AccountQuota,
+    scopes: &[String],
+    threshold_percent: u8,
+    now: i64,
+) -> Option<i64> {
+    limits_reached(quota, scopes, threshold_percent, now)
+        .try_fold(None, |latest: Option<i64>, end| {
+            end.map(|end| Some(latest.map_or(end, |l| l.max(end))))
+        })?
+}
+
+/// The soonest one of `providers` at its limit for `model` comes back below
+/// it (its own switch-away limit, or `pool_threshold`), unix seconds. `None`
+/// when none of them names when.
+pub fn first_back_below_limit(
+    providers: &[Provider],
+    model: Option<&str>,
+    pool_threshold: u8,
+    now: i64,
+) -> Option<i64> {
+    let quotas = QUOTAS.read().unwrap_or_else(|e| e.into_inner());
+    let scopes = applicable_scopes(
+        &MODEL_SCOPES.read().unwrap_or_else(|e| e.into_inner()),
+        model,
+    );
+    providers
+        .iter()
+        .filter_map(|p| {
+            back_below_limit_at(
+                quotas.get(&p.id)?,
+                &scopes,
+                threshold_for(p, pool_threshold),
+                now,
+            )
+        })
+        .min()
 }
 
 /// When the account's weekly window resets: the longest account-wide window,
@@ -648,9 +1056,11 @@ pub const THRESHOLD_MIN: u8 = 50;
 /// hour's wait costs little of it.
 const RECOVERY_HOLD_SECS: i64 = 3600;
 
-/// When the pool last passed each account over for a reason that leaves it
-/// able to serve other requests: a window or refusal scoped to one model, or
-/// a failure that says something about the account. Unix seconds.
+/// When the pool last passed each account over after a failure that says
+/// something about the account. Unix seconds. An account at its limit for one
+/// model alone is not noted: the request for that model moves and the app
+/// stays where it is (`at_limit_for_the_model_alone`), so its place for other
+/// models does not change.
 static PASSED_OVER: Lazy<Mutex<HashMap<String, i64>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// Notes that a request moved off `provider_id` after a failure that says
@@ -686,62 +1096,134 @@ fn takes_the_lead(challenger: Option<i64>, current: Option<i64>) -> bool {
     }
 }
 
-/// Orders accounts for `model`. The switching order lists the app's current
-/// account first, and it keeps the lead while it is not at its limit, unless
-/// another account's weekly window resets more than an hour sooner: that one
-/// leads, so its quota is used before it expires, and an account that went to
-/// the back for its session window comes back to the front once that window
-/// resets. An account passed over in the last hour for one model's quota, or
-/// after a failure of its own, does not take the lead that way; it follows
-/// the others. Other accounts not at their limit follow by weekly reset,
-/// those with no running weekly window in queue order. Accounts at their
-/// limit go last, in queue order. They stay in the list: when every account
-/// is spent the request still goes out and upstream's own answer reaches the
-/// client.
+/// A subscription account served from its stored login (a ChatGPT login for
+/// Codex, a captured Claude login), as against a relay or API-key card, which
+/// is paid for by the request.
+pub fn is_pooled_account(provider: &Provider) -> bool {
+    super::codex_pool::is_chatgpt_provider(provider)
+        || super::claude_pool::is_oauth_provider(provider)
+}
+
+/// Whether every subscription account in `pool` that can serve is at its
+/// limit for `model` while one of them is still below it for other models: a
+/// relay that serves such a request serves it for the model alone. An account
+/// whose login needs a new sign-in serves nothing and is not counted.
+pub fn spent_for_the_model_alone(
+    pool: &[Provider],
+    model: Option<&str>,
+    pool_threshold: u8,
+    now: i64,
+) -> bool {
+    let accounts: Vec<&Provider> = pool
+        .iter()
+        .filter(|p| {
+            is_pooled_account(p)
+                && !super::claude_pool::login_lapsed(p)
+                && !super::codex_pool::needs_sign_in(p)
+        })
+        .collect();
+    let below = |p: &Provider, model: Option<&str>| {
+        !is_spent(&p.id, model, threshold_for(p, pool_threshold), now)
+    };
+    model.is_some()
+        && accounts.iter().all(|&p| !below(p, model))
+        && accounts.iter().any(|&p| below(p, None))
+}
+
+/// Whether `provider` is at its limit for `model` alone: passed over for that
+/// model's own window or refusal while below its limit account-wide, with a
+/// login that can serve. A request for `model` then moves to another account
+/// and the app stays on this one, which still serves every other model.
+pub fn at_limit_for_the_model_alone(
+    provider: &Provider,
+    model: Option<&str>,
+    pool_threshold: u8,
+    now: i64,
+) -> bool {
+    let threshold = threshold_for(provider, pool_threshold);
+    model.is_some()
+        && !super::claude_pool::login_lapsed(provider)
+        && !super::codex_pool::needs_sign_in(provider)
+        && is_spent(&provider.id, model, threshold, now)
+        && !is_spent(&provider.id, None, threshold, now)
+}
+
+/// Orders accounts for `model`. Every subscription account not at its limit
+/// for `model` comes before every relay or API-key card, whichever is the
+/// app's current one. The switching order lists the app's current account
+/// first, and it keeps the lead over the others of its kind while it is not
+/// at its limit, unless another account's weekly window resets more than an
+/// hour sooner: that one leads, so its quota is used before it expires, and
+/// an account that went to the back for its session window comes back to the
+/// front once that window resets. An account passed over in the last hour
+/// after a failure of its own does not take the lead that way; it follows the
+/// other accounts of its kind. One at its limit for another model alone does
+/// take it. Other accounts
+/// not at their limit follow by weekly reset, those with no running weekly
+/// window in queue order. Accounts at their limit go last, in queue order:
+/// that is the switching order shown, and a request is sent to none of them
+/// (`ProviderRouter::select_for_request`).
 pub fn order_by_quota(
     providers: Vec<Provider>,
     model: Option<&str>,
     threshold_percent: u8,
 ) -> Vec<Provider> {
+    let (fresh, spent) = split_by_quota(providers, model, threshold_percent);
+    fresh.into_iter().chain(spent).collect()
+}
+
+/// `order_by_quota`'s two parts: the accounts below their limit for `model`,
+/// in the order they serve, and those at it, in queue order.
+pub fn split_by_quota(
+    providers: Vec<Provider>,
+    model: Option<&str>,
+    threshold_percent: u8,
+) -> (Vec<Provider>, Vec<Provider>) {
     let now = chrono::Utc::now().timestamp();
     let current = providers.first().map(|p| p.id.clone());
     let (mut fresh, spent): (Vec<_>, Vec<_>) = providers
         .into_iter()
         .partition(|p| !is_spent(&p.id, model, threshold_for(p, threshold_percent), now));
-    // Spent for this model alone, the account can still serve requests for
-    // others; noted, it does not take the app back on one of them.
-    for p in &spent {
-        if !is_spent(&p.id, None, threshold_for(p, threshold_percent), now) {
-            note_passed_over_at(&p.id, now);
-        }
-    }
     let quotas = QUOTAS.read().unwrap_or_else(|e| e.into_inner());
     let reset = |p: &Provider| quotas.get(&p.id).and_then(|q| weekly_reset_of(q, now));
+    // The hold keeps a passed-over account from taking the lead by recovery;
+    // it never puts a paid relay ahead of a subscription account with room.
     fresh.sort_by_cached_key(|p| {
         let held = current.as_deref() != Some(p.id.as_str()) && passed_over_recently(&p.id, now);
-        (held, reset(p).map_or((1, 0), |r| (0, r)))
+        (
+            !is_pooled_account(p),
+            held,
+            reset(p).map_or((1, 0), |r| (0, r)),
+        )
     });
     if let Some(at) = fresh
         .iter()
         .position(|p| current.as_deref() == Some(p.id.as_str()))
     {
-        if at > 0 && !takes_the_lead(reset(&fresh[0]), reset(&fresh[at])) {
+        if at > 0
+            && is_pooled_account(&fresh[at]) == is_pooled_account(&fresh[0])
+            && !takes_the_lead(reset(&fresh[0]), reset(&fresh[at]))
+        {
             let kept = fresh.remove(at);
             fresh.insert(0, kept);
         }
     }
     drop(quotas);
-    fresh.into_iter().chain(spent).collect()
+    (fresh, spent)
 }
 
 /// Why rotation served another account ahead of `current`, for the switch
-/// history: `current` was at its own switch-away limit or the pool's, or
+/// history: `current`'s balance is used up, it was at its own switch-away
+/// limit or the pool's, it is a relay and a subscription account has room, or
 /// another account's weekly window resets sooner.
 pub fn rotation_reason(
     current: &Provider,
     model: Option<&str>,
     pool_threshold: u8,
 ) -> (SwitchReason, String) {
+    if is_out_of_balance(&current.id) {
+        return (SwitchReason::Limit, "Its balance is used up".to_string());
+    }
     let now = chrono::Utc::now().timestamp();
     let threshold = threshold_for(current, pool_threshold);
     if is_spent(&current.id, model, threshold, now) {
@@ -751,6 +1233,11 @@ pub fn rotation_reason(
             format!("Reached its own {threshold}% switch-away limit")
         };
         (SwitchReason::Rotation, reason)
+    } else if !is_pooled_account(current) {
+        (
+            SwitchReason::Recovered,
+            "A subscription account has room, and serves before a relay".to_string(),
+        )
     } else {
         (
             SwitchReason::Recovered,
@@ -799,6 +1286,86 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(used, vec![10.2, 11.0, 0.0]);
+    }
+
+    fn window(name: Option<&str>, minutes: i64, used: f64, reset_at: i64) -> QuotaWindow {
+        QuotaWindow {
+            limit_name: name.map(str::to_string),
+            window_minutes: minutes,
+            used_percent: used,
+            reset_at: Some(reset_at),
+        }
+    }
+
+    #[test]
+    fn the_last_readings_kept_are_taken_back_at_launch() {
+        let db = Database::memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let week = now + 86_400;
+        let id = "restore-at-launch";
+        let keep = |w: QuotaWindow, observed_at: i64| {
+            db.record_quota_reading(
+                id,
+                w.limit_name.as_deref(),
+                w.window_minutes,
+                w.used_percent,
+                w.reset_at,
+                observed_at,
+            )
+            .unwrap()
+        };
+        keep(window(None, 10080, 97.0, week), now - 900);
+        keep(window(None, 10080, 99.0, week), now - 600);
+        // A five-hour window that has reset since its last reading.
+        keep(window(None, 300, 100.0, now - 60), now - 3600);
+        // A window of one model's, at its limit.
+        keep(window(Some("7d_restore"), 10080, 100.0, week), now - 300);
+        db.set_setting(
+            MODEL_SCOPES_KEY,
+            r#"{"restore-at-launch-model":["7d_restore"]}"#,
+        )
+        .unwrap();
+        // An account that answered before the readings were taken back keeps
+        // what it answered.
+        let answered = "restore-at-launch-answered";
+        record_windows(answered, None, vec![window(None, 10080, 20.0, week)]);
+        db.record_quota_reading(answered, None, 10080, 99.0, Some(week), now - 600)
+            .unwrap();
+
+        restore_readings(&db, now);
+
+        let quota = quota_snapshot().remove(id).unwrap();
+        assert_eq!(
+            quota.windows,
+            vec![
+                window(None, 10080, 99.0, week),
+                window(Some("7d_restore"), 10080, 100.0, week),
+            ]
+        );
+        assert_eq!(quota.observed_at, now - 300);
+        assert!(is_spent(id, None, 98, now));
+        assert!(!is_spent(id, None, 100, now));
+        assert!(is_spent(id, Some("restore-at-launch-model"), 100, now));
+        assert!(!is_spent(id, Some("restore-at-launch-other"), 100, now));
+        assert!(!is_spent(answered, None, 98, now));
+    }
+
+    #[test]
+    fn which_windows_a_model_carries_is_saved_for_the_next_run() {
+        keep_quota_history(std::sync::Arc::new(Database::memory().unwrap()));
+        let db = QUOTA_HISTORY.get().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        record_windows(
+            "scopes-saved",
+            Some("scopes-saved-model"),
+            vec![window(Some("7d_saved"), 10080, 10.0, now + 3600)],
+        );
+        let saved: HashMap<String, Vec<String>> =
+            serde_json::from_str(&db.get_setting(MODEL_SCOPES_KEY).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            saved.get("scopes-saved-model"),
+            Some(&vec!["7d_saved".to_string()])
+        );
     }
 
     #[test]
@@ -905,7 +1472,7 @@ mod tests {
             observed_at: 1000,
             limited_until: None,
             scoped_limited_until: HashMap::new(),
-            usage_reset_at: HashMap::new(),
+            ..Default::default()
         }
     }
 
@@ -1010,11 +1577,98 @@ mod tests {
     }
 
     #[test]
+    fn an_account_comes_back_below_its_limit_when_all_that_holds_it_there_ends() {
+        let mut q = quota(99.0, Some(2000), None);
+        assert_eq!(back_below_limit_at(&q, &[], 98, 1500), Some(2000));
+        q.limited_until = Some(2500);
+        assert_eq!(back_below_limit_at(&q, &[], 98, 1500), Some(2500));
+        q.scoped_limited_until.insert("7d_oi".to_string(), 3000);
+        assert_eq!(back_below_limit_at(&q, &fable(), 98, 1500), Some(3000));
+        assert_eq!(back_below_limit_at(&q, &[], 98, 1500), Some(2500));
+        // Below the limit, or past every end, it is not at its limit.
+        assert_eq!(
+            back_below_limit_at(&quota(50.0, Some(2000), None), &[], 98, 1500),
+            None
+        );
+        assert_eq!(back_below_limit_at(&q, &fable(), 98, 3500), None);
+        // A reading that names no reset gives no time.
+        let unknown = quota(99.0, None, None);
+        assert!(quota_is_spent(&unknown, &[], 98, 1500));
+        assert_eq!(back_below_limit_at(&unknown, &[], 98, 1500), None);
+    }
+
+    #[test]
     fn refusal_spends_the_account_until_its_reset() {
         let mut q = quota(10.0, None, None);
         q.limited_until = Some(2000);
         assert!(quota_is_spent(&q, &[], 98, 1500));
         assert!(!quota_is_spent(&q, &[], 98, 2500));
+    }
+
+    // A relay answering 403 "insufficient balance" stayed Claude's account.
+    // A balance used up holds the card at its limit,
+    // for every model and limit, until it is topped up.
+    #[test]
+    fn a_card_out_of_balance_is_at_its_limit_until_it_is_cleared() {
+        let id = "out-of-balance-card";
+        let card = Provider::with_id(id.into(), id.into(), serde_json::json!({}), None);
+        let now = chrono::Utc::now().timestamp();
+        assert!(!is_spent(id, None, 98, now));
+        assert!(record_out_of_balance(id, now));
+        assert!(!record_out_of_balance(id, now + 60), "held once");
+        for threshold in [50, 98, 100] {
+            assert!(is_spent(id, None, threshold, now));
+            assert!(is_spent(id, Some("claude-fable-5-2"), threshold, now));
+        }
+        assert!(
+            is_spent(id, None, 98, now + 30 * 86_400),
+            "no end of its own"
+        );
+        assert_eq!(
+            held_for_balance().iter().find(|h| h.0 == id),
+            Some(&(id.to_string(), now, None))
+        );
+        note_balance_at_refusal(id, -0.05);
+        assert_eq!(
+            held_for_balance().iter().find(|h| h.0 == id).map(|h| h.2),
+            Some(Some(-0.05))
+        );
+        assert_eq!(
+            rotation_reason(&card, None, 98),
+            (SwitchReason::Limit, "Its balance is used up".to_string())
+        );
+        // It names no time it comes back; another card at its limit does.
+        let other = "out-of-balance-neighbour";
+        record_windows(
+            other,
+            None,
+            vec![QuotaWindow {
+                limit_name: None,
+                window_minutes: 10080,
+                used_percent: 99.0,
+                reset_at: Some(now + 3600),
+            }],
+        );
+        let neighbour = Provider::with_id(other.into(), other.into(), serde_json::json!({}), None);
+        assert_eq!(first_back_below_limit(&[card.clone()], None, 98, now), None);
+        assert_eq!(
+            first_back_below_limit(&[card.clone(), neighbour], None, 98, now),
+            Some(now + 3600)
+        );
+
+        assert!(clear_out_of_balance(id, "test"));
+        assert!(!clear_out_of_balance(id, "test"));
+        assert!(!is_spent(id, None, 98, now));
+        assert!(held_for_balance().iter().all(|h| h.0 != id));
+        // A balance read after the hold ended is not kept, and a new hold
+        // starts with none.
+        note_balance_at_refusal(id, 5.0);
+        assert!(record_out_of_balance(id, now));
+        assert_eq!(
+            held_for_balance().iter().find(|h| h.0 == id).map(|h| h.2),
+            Some(None)
+        );
+        clear_out_of_balance(id, "test");
     }
 
     fn session_and_week(id: &str, session_used: f64, session_reset: i64, week_reset: i64) {
@@ -1245,10 +1899,291 @@ mod tests {
         assert_eq!(take(&mut q, 93.0, 1000), 93.0, "six points is a reset");
         assert_eq!(take(&mut q, 99.0, 1000 + LATE_ANSWER_SECS - 1), 93.0);
         assert_eq!(take(&mut q, 99.0, 1000 + LATE_ANSWER_SECS), 99.0);
-        // A reading of another window is not compared.
+        // A reading of the window after one that has ended is not compared.
         let mut q = quota(99.0, Some(reset - 2 * 3_600), None);
-        assert_eq!(take(&mut q, 10.0, 1000), 10.0);
+        assert_eq!(take(&mut q, 10.0, reset), 10.0);
         assert!(q.usage_reset_at.is_empty());
+    }
+
+    #[test]
+    fn a_reset_that_starts_a_new_window_is_taken_and_not_undone_by_a_late_answer() {
+        // After a banked Codex reset an account reads 0 % of a fresh week
+        // ending later; the pool must not keep it at 99 % or 100 % of the
+        // old week, refused until that ends.
+        let now = chrono::Utc::now().timestamp();
+        let (old_week, new_week) = (now + 2 * 86_400, now + 7 * 86_400);
+        let id = "moved-reset";
+        let week = |used: f64, reset: i64| {
+            record_windows(id, None, vec![window(None, 10080, used, reset)])
+        };
+        let stored = || {
+            let w = quota_snapshot()[id].windows[0].clone();
+            (w.used_percent, w.reset_at)
+        };
+        week(100.0, old_week);
+        record_limited_until(id, old_week);
+        assert!(is_spent(id, None, 99, now));
+        week(0.0, new_week);
+        assert_eq!(stored(), (0.0, Some(new_week)));
+        assert!(!is_spent(id, None, 99, now));
+        // An answer from the week that ended, arriving after, does not undo it.
+        week(100.0, old_week + 1);
+        assert_eq!(stored(), (0.0, Some(new_week)));
+        assert!(!is_spent(id, None, 99, now));
+        // The new week climbs as usual.
+        week(2.0, new_week + 1);
+        assert_eq!(stored(), (2.0, Some(new_week + 1)));
+    }
+
+    #[test]
+    fn an_answer_from_the_window_a_reset_ended_is_ignored_for_ten_minutes() {
+        let (old_week, new_week) = (100_000, 700_000);
+        let take = |q: &mut AccountQuota, used: f64, reset: i64, now: i64| {
+            let mut windows = vec![window(None, 10080, used, reset)];
+            ignore_late_answers("moved-late", q, &mut windows, now);
+            merge_windows(q, windows);
+            (q.windows[0].used_percent, q.windows[0].reset_at)
+        };
+        let mut q = quota(99.0, Some(old_week), None);
+        assert_eq!(take(&mut q, 0.0, new_week, 1000), (0.0, Some(new_week)));
+        assert_eq!(
+            take(&mut q, 99.0, old_week, 1000 + LATE_ANSWER_SECS - 1),
+            (0.0, Some(new_week))
+        );
+        assert_eq!(
+            take(&mut q, 99.0, old_week, 1000 + LATE_ANSWER_SECS),
+            (99.0, Some(old_week))
+        );
+        // A window that ends later reading no lower is taken, and is no reset.
+        let mut q = quota(10.0, Some(old_week), None);
+        assert_eq!(take(&mut q, 12.0, new_week, 1000), (12.0, Some(new_week)));
+        assert!(q.usage_reset_at.is_empty());
+    }
+
+    #[test]
+    fn a_reset_of_the_week_resets_the_model_windows_that_end_with_it() {
+        // An account at 77 % of its week and 99 % of Fable's, both ending
+        // together; after a Fable reset on claude.ai a usage read gives 28 %
+        // of the week, and a Fable request must be able to go to it again.
+        let now = chrono::Utc::now().timestamp();
+        let week = now + 5 * 86_400;
+        let id = "model-windows-reset";
+        let model = Some("model-windows-reset-fable");
+        let names = || {
+            quota_snapshot()[id]
+                .windows
+                .iter()
+                .map(|w| (w.limit_name.clone(), w.used_percent))
+                .collect::<Vec<_>>()
+        };
+        record_windows(
+            id,
+            model,
+            vec![
+                window(None, 10080, 77.0, week),
+                window(Some("7d_oi"), 10080, 99.0, week),
+            ],
+        );
+        // Windows of other models: one of another length, one of a week ending
+        // two days later.
+        record_windows(
+            id,
+            None,
+            vec![
+                window(None, 10080, 77.0, week),
+                window(Some("5h_other"), 300, 99.0, now + 3600),
+                window(Some("7d_later"), 10080, 99.0, week + 2 * 86_400),
+            ],
+        );
+        record_scoped_limited_until(id, "7d_oi", week);
+        assert!(is_spent(id, model, 99, now));
+        assert!(!is_spent(id, None, 99, now));
+        assert!(is_spent_for_any_model(id, 99, now));
+
+        // A late answer is no reset: Fable's reading stands.
+        record_windows(id, None, vec![window(None, 10080, 75.0, week)]);
+        assert!(is_spent(id, model, 99, now));
+
+        record_windows(id, None, vec![window(None, 10080, 28.0, week - 1)]);
+        assert!(!is_spent(id, model, 99, now));
+        assert_eq!(
+            names(),
+            [
+                (None, 28.0),
+                (Some("5h_other".to_string()), 99.0),
+                (Some("7d_later".to_string()), 99.0),
+            ]
+        );
+        assert!(quota_snapshot()[id].scoped_limited_until.is_empty());
+        // Fable's next answer reads its window again.
+        record_windows(
+            id,
+            model,
+            vec![
+                window(None, 10080, 28.0, week),
+                window(Some("7d_oi"), 10080, 0.0, week),
+            ],
+        );
+        assert!(!is_spent(id, model, 99, now));
+        assert_eq!(names()[3], (Some("7d_oi".to_string()), 0.0));
+    }
+
+    #[test]
+    fn a_model_window_read_with_the_reset_keeps_that_reading() {
+        keep_quota_history(std::sync::Arc::new(Database::memory().unwrap()));
+        let db = QUOTA_HISTORY.get().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let week = now + 5 * 86_400;
+        let id = "model-window-read-with-reset";
+        let model = Some("model-window-read-with-reset-fable");
+        let read = |used: f64, fable: f64| {
+            record_windows(
+                id,
+                model,
+                vec![
+                    window(None, 10080, used, week),
+                    window(Some("7d_oi"), 10080, fable, week),
+                ],
+            )
+        };
+        read(77.0, 99.0);
+        read(28.0, 99.0);
+        assert!(is_spent(id, model, 99, now));
+        // Kept with the reset though it did not change, so a restart takes it
+        // back.
+        let kept: Vec<(Option<String>, f64)> = {
+            let conn = db.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT limit_name, used_percent FROM quota_readings
+                     WHERE provider_id = ?1 ORDER BY id",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows
+        };
+        let fable = Some("7d_oi".to_string());
+        assert_eq!(
+            kept,
+            [
+                (None, 77.0),
+                (fable.clone(), 99.0),
+                (None, 28.0),
+                (fable, 99.0)
+            ]
+        );
+        let readings = db.last_quota_readings(now).unwrap();
+        let drops = db.account_wide_drops(now).unwrap();
+        let (_, last_fable, read_at) = readings
+            .iter()
+            .find(|(p, w, _)| p == id && w.limit_name.is_some())
+            .unwrap();
+        assert!(!reset_after(id, last_fable, *read_at, &drops));
+
+        read(10.0, 0.0);
+        assert!(!is_spent(id, model, 99, now));
+    }
+
+    #[test]
+    fn a_reset_that_starts_a_new_week_resets_the_model_windows_of_the_old_one() {
+        let now = chrono::Utc::now().timestamp();
+        let (old_week, new_week) = (now + 2 * 86_400, now + 7 * 86_400);
+        let id = "model-windows-moved";
+        let model = Some("model-windows-moved-fable");
+        record_windows(
+            id,
+            model,
+            vec![
+                window(None, 10080, 100.0, old_week),
+                window(Some("7d_oi"), 10080, 99.0, old_week),
+            ],
+        );
+        record_windows(id, None, vec![window(None, 10080, 0.0, new_week)]);
+        assert!(!is_spent(id, model, 99, now));
+        assert_eq!(quota_snapshot()[id].windows.len(), 1);
+    }
+
+    #[test]
+    fn a_model_window_a_later_reset_ended_is_not_taken_back_at_launch() {
+        let db = Database::memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let week = now + 5 * 86_400;
+        // Each account's readings, oldest first: Fable's or the week's, the
+        // share used, when the window ends, and how long ago it was read.
+        let keep = |id: &str, readings: &[(Option<&str>, f64, i64, i64)]| {
+            for &(name, used, reset, ago) in readings {
+                db.record_quota_reading(id, name, 10080, used, Some(reset), now - ago)
+                    .unwrap();
+            }
+        };
+        let fable = |id: &str| {
+            quota_snapshot()[id]
+                .windows
+                .iter()
+                .find(|w| w.limit_name.as_deref() == Some("7d_oi"))
+                .map(|w| w.used_percent)
+        };
+        let oi = Some("7d_oi");
+        // Reset after Fable's last reading.
+        keep(
+            "launch-reset",
+            &[
+                (None, 77.0, week, 300),
+                (oi, 99.0, week, 290),
+                (None, 28.0, week - 1, 100),
+            ],
+        );
+        // A drop of two points, kept before late answers were ignored, is none.
+        keep(
+            "launch-late",
+            &[
+                (None, 77.0, week, 300),
+                (oi, 99.0, week, 290),
+                (None, 75.0, week, 100),
+            ],
+        );
+        // Fable read again after the reset, and read with it.
+        keep(
+            "launch-reread",
+            &[
+                (None, 77.0, week, 300),
+                (oi, 99.0, week, 290),
+                (None, 28.0, week, 200),
+                (oi, 1.0, week, 100),
+            ],
+        );
+        keep(
+            "launch-with",
+            &[
+                (None, 77.0, week, 300),
+                (oi, 99.0, week, 290),
+                (None, 28.0, week, 100),
+                (oi, 99.0, week, 100),
+            ],
+        );
+        // A reset that started a new week.
+        let old_week = now + 86_400;
+        keep(
+            "launch-moved",
+            &[
+                (None, 99.0, old_week, 300),
+                (oi, 99.0, old_week, 290),
+                (None, 0.0, week, 100),
+            ],
+        );
+
+        restore_readings(&db, now);
+
+        assert_eq!(fable("launch-reset"), None);
+        assert_eq!(quota_snapshot()["launch-reset"].windows.len(), 1);
+        assert_eq!(fable("launch-late"), Some(99.0));
+        assert_eq!(fable("launch-reread"), Some(1.0));
+        assert_eq!(fable("launch-with"), Some(99.0));
+        assert_eq!(fable("launch-moved"), None);
     }
 
     #[test]
@@ -1289,66 +2224,69 @@ mod tests {
         );
     }
 
+    // An account whose week ends first is at its limit for Fable alone. One
+    // Fable request used to move Claude off it, and the hour's hold that
+    // followed kept Opus, Sonnet and Haiku on the only account with Fable
+    // left. The Fable request moves; the account keeps its place for every
+    // other model.
     #[test]
-    fn an_account_passed_over_for_one_model_does_not_take_the_app_back_for_another() {
+    fn an_account_at_its_limit_for_one_model_keeps_its_place_for_the_others() {
         let now = chrono::Utc::now().timestamp();
         let day = 86_400;
+        let (fable, opus) = (Some("scoped-test-fable"), Some("scoped-test-opus"));
         record_windows(
             "scoped-spent",
-            Some("scoped-test-fable"),
+            fable,
             vec![
-                QuotaWindow {
-                    limit_name: None,
-                    window_minutes: 10080,
-                    used_percent: 50.0,
-                    reset_at: Some(now + day),
-                },
-                QuotaWindow {
-                    limit_name: Some("7d_oi".into()),
-                    window_minutes: 10080,
-                    used_percent: 99.0,
-                    reset_at: Some(now + day),
-                },
+                window(None, 10080, 50.0, now + day),
+                window(Some("7d_oi"), 10080, 99.0, now + day),
             ],
         );
         session_at("scoped-other", 10.0, now + 5 * day);
-        // Its week ends first, so it leads while nothing has passed it over.
+        let spent = account("scoped-spent");
+        assert!(at_limit_for_the_model_alone(&spent, fable, 98, now));
+        assert!(!at_limit_for_the_model_alone(&spent, opus, 98, now));
+        assert!(!at_limit_for_the_model_alone(&spent, None, 98, now));
+        assert!(!at_limit_for_the_model_alone(
+            &account("scoped-other"),
+            fable,
+            98,
+            now
+        ));
+        // Its week ends first, so it leads for Opus.
         assert_eq!(
             ids(order_by_quota(
                 queue(&["scoped-other", "scoped-spent"]),
-                Some("scoped-test-opus"),
+                opus,
                 98
             )),
             ["scoped-spent", "scoped-other"]
         );
-        // A Fable request passes it over and the app moves on.
+        // A Fable request goes to the other account.
         assert_eq!(
             ids(order_by_quota(
                 queue(&["scoped-spent", "scoped-other"]),
-                Some("scoped-test-fable"),
+                fable,
                 98
             )),
             ["scoped-other", "scoped-spent"]
         );
-        // An Opus request next does not take the app back.
-        assert_eq!(
-            ids(order_by_quota(
-                queue(&["scoped-other", "scoped-spent"]),
-                Some("scoped-test-opus"),
-                98
-            )),
-            ["scoped-other", "scoped-spent"]
-        );
-        // An hour without being passed over, it leads again.
-        note_passed_over_at("scoped-spent", now - RECOVERY_HOLD_SECS);
-        assert_eq!(
-            ids(order_by_quota(
-                queue(&["scoped-other", "scoped-spent"]),
-                Some("scoped-test-opus"),
-                98
-            )),
-            ["scoped-spent", "scoped-other"]
-        );
+        // The next Opus request still goes to it, whichever account the app
+        // is on: nothing holds it.
+        for current in ["scoped-spent", "scoped-other"] {
+            let other = if current == "scoped-spent" {
+                "scoped-other"
+            } else {
+                "scoped-spent"
+            };
+            assert_eq!(
+                ids(order_by_quota(queue(&[current, other]), opus, 98)),
+                ["scoped-spent", "scoped-other"]
+            );
+        }
+        // At its limit account-wide, it is out of more than Fable.
+        session_at("scoped-spent", 99.0, now + day);
+        assert!(!at_limit_for_the_model_alone(&spent, fable, 98, now));
     }
 
     #[test]
@@ -1387,6 +2325,141 @@ mod tests {
             )),
             ["failed-soonest", "failed-third", "failed-current"]
         );
+    }
+
+    /// A captured Claude login: a subscription account of the pool.
+    fn official(id: &str) -> Provider {
+        let mut card = account(id);
+        card.category = Some("official".into());
+        card.meta = Some(crate::provider::ProviderMeta {
+            captured_claude_account: Some(crate::provider::CapturedClaudeAccountMeta {
+                account_uuid: format!("{id}-account"),
+                email_address: format!("{id}@example.com"),
+                captured_at: 1,
+            }),
+            ..Default::default()
+        });
+        card
+    }
+
+    // Official cards at 99 % of Fable's week were passed over on every Fable
+    // request and held for it, and a relay, with no weekly window, used to
+    // sort ahead of them for Opus, Sonnet and Haiku too while they had room
+    // left in their week.
+    #[test]
+    fn a_relay_never_leads_a_subscription_account_with_room_held_or_not() {
+        let now = chrono::Utc::now().timestamp();
+        let day = 86_400;
+        let (fable, opus) = (Some("held-relay-fable"), Some("held-relay-opus"));
+        for (id, used, reset) in [
+            ("held-relay-a", 84.0, now + day),
+            ("held-relay-b", 71.0, now + 2 * day),
+        ] {
+            record_windows(
+                id,
+                fable,
+                vec![
+                    window(None, 10080, used, reset),
+                    window(Some("7d_oi"), 10080, 99.0, reset),
+                ],
+            );
+        }
+        let relay = || account("held-relay-kuai");
+        let queue = |current: &str| {
+            let mut queue = vec![official("held-relay-a"), official("held-relay-b"), relay()];
+            let at = queue.iter().position(|p| p.id == current).unwrap();
+            let first = queue.remove(at);
+            queue.insert(0, first);
+            queue
+        };
+
+        // Fable: no subscription account has room, so the relay serves it.
+        assert_eq!(
+            ids(order_by_quota(queue("held-relay-a"), fable, 98)),
+            ["held-relay-kuai", "held-relay-a", "held-relay-b"]
+        );
+        // Each card then fails a request of its own, and is held for it.
+        note_passed_over("held-relay-a");
+        note_passed_over("held-relay-b");
+        // Opus with the relay current: both accounts are held, and both come
+        // first, by weekly reset.
+        assert_eq!(
+            ids(order_by_quota(queue("held-relay-kuai"), opus, 98)),
+            ["held-relay-a", "held-relay-b", "held-relay-kuai"]
+        );
+        assert_eq!(
+            rotation_reason(&relay(), opus, 98),
+            (
+                SwitchReason::Recovered,
+                "A subscription account has room, and serves before a relay".to_string()
+            )
+        );
+        // Opus on an account: it keeps the lead; the held one does not take
+        // it by recovery, and still comes before the relay.
+        assert_eq!(
+            ids(order_by_quota(queue("held-relay-b"), opus, 98)),
+            ["held-relay-b", "held-relay-a", "held-relay-kuai"]
+        );
+        // An account never read comes before the relay too.
+        assert_eq!(
+            ids(order_by_quota(
+                vec![relay(), official("held-relay-unread")],
+                opus,
+                98
+            )),
+            ["held-relay-unread", "held-relay-kuai"]
+        );
+        // With no subscription account below its limit, the relay serves.
+        for (id, reset) in [("held-relay-a", now + day), ("held-relay-b", now + 2 * day)] {
+            session_at(id, 99.0, reset);
+        }
+        assert_eq!(
+            ids(order_by_quota(queue("held-relay-b"), opus, 98)),
+            ["held-relay-kuai", "held-relay-b", "held-relay-a"]
+        );
+    }
+
+    #[test]
+    fn a_request_is_spent_for_its_model_alone_while_an_account_has_room_for_others() {
+        let now = chrono::Utc::now().timestamp();
+        let day = 86_400;
+        let fable = Some("model-alone-fable");
+        for id in ["model-alone-a", "model-alone-b"] {
+            record_windows(
+                id,
+                fable,
+                vec![
+                    window(None, 10080, 70.0, now + day),
+                    window(Some("7d_oi"), 10080, 99.0, now + day),
+                ],
+            );
+        }
+        let pool = |extra: &[Provider]| {
+            let mut pool = vec![official("model-alone-a"), official("model-alone-b")];
+            pool.extend_from_slice(extra);
+            pool.push(account("model-alone-relay"));
+            pool
+        };
+        assert!(spent_for_the_model_alone(&pool(&[]), fable, 98, now));
+        assert!(!spent_for_the_model_alone(
+            &pool(&[]),
+            Some("model-alone-opus"),
+            98,
+            now
+        ));
+        assert!(!spent_for_the_model_alone(&pool(&[]), None, 98, now));
+        // An account with room for the model itself.
+        assert!(!spent_for_the_model_alone(
+            &pool(&[official("model-alone-unread")]),
+            fable,
+            98,
+            now
+        ));
+        // No account has room for anything: the relay serves for good.
+        for id in ["model-alone-a", "model-alone-b"] {
+            session_at(id, 99.0, now + day);
+        }
+        assert!(!spent_for_the_model_alone(&pool(&[]), fable, 98, now));
     }
 
     #[test]

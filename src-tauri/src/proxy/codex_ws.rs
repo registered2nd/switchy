@@ -39,6 +39,7 @@ use super::server::ProxyState;
 use super::ProxyError;
 use crate::app_config::AppType;
 use crate::database::SwitchReason;
+use crate::error::AppError;
 use crate::provider::Provider;
 
 /// How often an idle connection checks whether the pool would still choose
@@ -88,22 +89,60 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
 }
 
-/// The ChatGPT accounts the pool would serve Codex from now, in order. Empty
-/// when its first choice is not a ChatGPT login: that is served over HTTP.
-async fn chosen_accounts(state: &ProxyState) -> Vec<Provider> {
-    let Ok(providers) = state.provider_router.select_providers("codex", None).await else {
-        return Vec::new();
-    };
+/// The ChatGPT accounts the pool would serve a Codex request for `model` from
+/// now, in order, or why it serves none (`AppError::PoolAtLimit` when every
+/// account is at its switch-away limit). Empty when its first choice is not a
+/// ChatGPT login: that is served over HTTP.
+async fn serving_accounts(
+    state: &ProxyState,
+    model: Option<&str>,
+) -> Result<Vec<Provider>, AppError> {
+    let providers = state
+        .provider_router
+        .select_for_request("codex", model)
+        .await?;
     if !providers
         .first()
         .is_some_and(super::codex_pool::is_chatgpt_provider)
     {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    providers
+    Ok(providers
         .into_iter()
         .filter(super::codex_pool::is_chatgpt_provider)
-        .collect()
+        .collect())
+}
+
+/// The ChatGPT accounts the pool would serve Codex from now, in order; empty
+/// when it would serve none of them.
+async fn chosen_accounts(state: &ProxyState) -> Vec<Provider> {
+    serving_accounts(state, None).await.unwrap_or_default()
+}
+
+/// The pool's switch-away limit, when the pool rotates Codex's accounts and
+/// `provider` is at its limit for `model`: a turn for `model` is then not
+/// sent on it.
+async fn at_limit(state: &ProxyState, provider: &Provider, model: Option<&str>) -> Option<u8> {
+    let threshold = state.provider_router.rotating_threshold("codex").await?;
+    super::account_pool::is_spent(
+        &provider.id,
+        model,
+        super::account_pool::threshold_for(provider, threshold),
+        chrono::Utc::now().timestamp(),
+    )
+    .then_some(threshold)
+}
+
+/// The error event a turn gets when every pooled account is at its limit for
+/// its model, in the form the backend sends a usage-limit refusal.
+fn pool_at_limit_event(model: Option<&str>, retry_at: Option<i64>) -> Message {
+    let error =
+        super::error::pool_at_limit_codex_error(model, retry_at, chrono::Utc::now().timestamp());
+    Message::Text(
+        serde_json::json!({ "type": "error", "status": 429, "error": error })
+            .to_string()
+            .into(),
+    )
 }
 
 /// Why the pool chose an account other than Codex's current provider.
@@ -183,14 +222,16 @@ struct ClientHandshake {
 /// path, the current provider refusing for something not about the account
 /// (a passing network fault, a refusal of the request itself) leaves Codex on
 /// it: the next account serves the connection, which closes once the pool
-/// would serve the current one again.
+/// would serve the current one again. With `app_stays` the connection moves
+/// that way from the start: the current provider is at its limit for the
+/// turn's model alone.
 async fn connect_first(
     state: &ProxyState,
     accounts: Vec<Provider>,
     handshake: &ClientHandshake,
     mut passed_over: Option<(SwitchReason, String)>,
+    mut app_stays: bool,
 ) -> Option<(Provider, Upstream, HeaderMap, String)> {
-    let mut app_stays = false;
     for provider in accounts {
         match connect_upstream(state, &provider, handshake).await {
             Ok((upstream, headers, route_key)) => {
@@ -247,7 +288,7 @@ pub async fn handle(
         query: request.uri().query().map(str::to_string),
     };
     let Some((provider, upstream, upstream_headers, route_key)) =
-        connect_first(&state, accounts, &handshake, None).await
+        connect_first(&state, accounts, &handshake, None, false).await
     else {
         log::warn!("[CodexWS] no account accepted the websocket; Codex falls back to HTTP");
         return fall_back_to_http();
@@ -616,6 +657,92 @@ async fn relay(
                         streaming = false;
                         held.clear();
                         tried = vec![provider.id.clone()];
+                        // A turn is not sent on an account at its switch-away
+                        // limit: it goes to one below its limit, as a turn
+                        // refused for usage does, and with none left it is
+                        // answered here.
+                        let model = turn_log
+                            .as_ref()
+                            .map(|t| t.request_model.clone())
+                            .filter(|m| m != "unknown");
+                        if let Some(threshold) = at_limit(&state, &provider, model.as_deref()).await {
+                            if continues_earlier_turn(&message) {
+                                break 'relay "account at its switch-away limit; Codex resends the turn in full".to_string();
+                            }
+                            match serving_accounts(&state, model.as_deref()).await {
+                                Err(AppError::PoolAtLimit { retry_at }) => {
+                                    log::info!(
+                                        "[CodexWS] provider={}: every pooled account is at its switch-away limit; the turn is answered here",
+                                        provider.id
+                                    );
+                                    if client_tx
+                                        .send(pool_at_limit_event(model.as_deref(), retry_at))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break 'relay "client closed".to_string();
+                                    }
+                                    turn = None;
+                                    turn_log = None;
+                                    continue 'relay;
+                                }
+                                Ok(accounts) => {
+                                    let others = untried_accounts(
+                                        accounts,
+                                        &tried,
+                                        chrono::Utc::now().timestamp(),
+                                    );
+                                    let ids: Vec<String> =
+                                        others.iter().map(|p| p.id.clone()).collect();
+                                    let reason = super::account_pool::rotation_reason(
+                                        &provider,
+                                        model.as_deref(),
+                                        threshold,
+                                    );
+                                    // Out of this model alone, Codex's own
+                                    // account keeps serving the others.
+                                    let app_stays = is_current(&state, &provider)
+                                        && super::account_pool::at_limit_for_the_model_alone(
+                                            &provider,
+                                            model.as_deref(),
+                                            threshold,
+                                            chrono::Utc::now().timestamp(),
+                                        );
+                                    let reached = connect_first(
+                                        &state,
+                                        others,
+                                        &handshake,
+                                        Some(reason),
+                                        app_stays,
+                                    )
+                                    .await;
+                                    tried.extend(attempted(
+                                        ids,
+                                        reached.as_ref().map(|(next, ..)| next.id.as_str()),
+                                    ));
+                                    let Some((next, upstream, _, next_route_key)) = reached else {
+                                        break 'relay "account at its switch-away limit and no other account accepted the turn".to_string();
+                                    };
+                                    log::info!(
+                                        "[CodexWS] provider={} is at its switch-away limit; the turn goes to provider={}",
+                                        provider.id,
+                                        next.id
+                                    );
+                                    let (tx, rx) = upstream.split();
+                                    let _ = upstream_tx.send(Message::Close(None)).await;
+                                    upstream_tx = tx;
+                                    upstream_rx = rx;
+                                    provider = next;
+                                    route_key = next_route_key;
+                                    answered = false;
+                                }
+                                Err(e) => {
+                                    break 'relay format!(
+                                        "account at its switch-away limit and the pool chose no other ({e})"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 let closing = matches!(message, Message::Close(_));
@@ -635,6 +762,9 @@ async fn relay(
                 if let Message::Text(text) = &message {
                     let text = text.as_str().to_string();
                     let kind = event_type(&text).unwrap_or_default();
+                    if kind == "codex.rate_limits" {
+                        super::codex_pool::record_rate_limit_event(&provider.id, &text);
+                    }
                     let error = error_event(&text);
                     if let Some((status, quota)) = &error {
                         super::codex_pool::record_quota(&provider.id, quota);
@@ -663,7 +793,8 @@ async fn relay(
                             let ids: Vec<String> = others.iter().map(|p| p.id.clone()).collect();
                             let reason = (SwitchReason::Limit, "Usage limit reached".to_string());
                             let reached =
-                                connect_first(&state, others, &handshake, Some(reason)).await;
+                                connect_first(&state, others, &handshake, Some(reason), false)
+                                    .await;
                             tried.extend(attempted(
                                 ids,
                                 reached.as_ref().map(|(next, ..)| next.id.as_str()),
@@ -735,7 +866,12 @@ async fn relay(
                 if refused {
                     break "account refused for usage".to_string();
                 }
-                let chosen = chosen_accounts(&state).await.into_iter().next().map(|p| p.id);
+                let chosen = match serving_accounts(&state, None).await {
+                    // Every account is at its limit: the connection stays, and
+                    // its turns are answered here until one is below it again.
+                    Err(AppError::PoolAtLimit { .. }) => continue,
+                    accounts => accounts.unwrap_or_default().into_iter().next().map(|p| p.id),
+                };
                 if chosen.as_deref() != Some(provider.id.as_str()) {
                     break format!(
                         "pool now serves {}",
@@ -892,6 +1028,23 @@ mod tests {
             ids(untried_accounts(accounts(), &tried, now + 601)),
             ["ws-turn-c"]
         );
+    }
+
+    #[test]
+    fn a_turn_every_account_is_at_its_limit_for_gets_the_backends_usage_refusal() {
+        let reset = chrono::Utc::now().timestamp() + 600;
+        let Message::Text(text) = pool_at_limit_event(Some("gpt-x"), Some(reset)) else {
+            panic!("a text frame");
+        };
+        let (status, _) = error_event(text.as_str()).expect("error event");
+        assert_eq!(status, 429);
+        assert!(super::super::codex_pool::is_usage_limit_refusal(
+            status,
+            Some(text.as_str())
+        ));
+        assert!(ends_turn(&event_type(text.as_str()).unwrap()));
+        let event: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(event["error"]["resets_at"], reset);
     }
 
     #[test]

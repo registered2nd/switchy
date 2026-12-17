@@ -314,14 +314,49 @@ const KNOWN_TIERS: &[&str] = &[
 /// `claude-code/<version>` (verified 2026-09-17: no UA, curl, Mozilla and
 /// `claude-cli/...` all 429; only this form gets 200). Same shape Claude Code
 /// itself sends on this call.
-const CLAUDE_USAGE_USER_AGENT: &str = "claude-code/2.1.276";
+pub(crate) const CLAUDE_USAGE_USER_AGENT: &str = "claude-code/2.1.276";
 
-/// Query the official Claude subscription quota
-async fn query_claude_quota(access_token: &str) -> SubscriptionQuota {
-    let client = crate::proxy::http_client::get();
+/// Where a Claude login's usage is read: its five-hour and weekly windows.
+pub(crate) const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 
+/// Where a ChatGPT login's Codex usage is read.
+pub(crate) const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+/// Gives the pool a usage reading of `provider_id`'s own login, taken as an
+/// answer's reading is (`quota_recheck::take_reading`), so a reset the card
+/// shows serves the account again at once. Without it an account at its
+/// limit, which is sent no request, kept its last reading while its card read
+/// a fresh week.
+fn take_pool_reading(provider_id: &str, windows: Vec<crate::proxy::account_pool::QuotaWindow>) {
+    if let Err(e) = crate::proxy::quota_recheck::take_reading(provider_id, windows) {
+        log::debug!(
+            "[subscription] the pool did not take the usage reading of provider={provider_id}: {e}"
+        );
+    }
+}
+
+/// The client a usage read goes through: the route of the card whose login it
+/// carries (the card's own proxy, else the global one), or the global route
+/// for a login no card holds.
+fn card_client(card: Option<&crate::provider::Provider>) -> Result<reqwest::Client, String> {
+    match card {
+        Some(card) => crate::proxy::http_client::get_for_provider(
+            card.meta.as_ref().and_then(|m| m.proxy_config.as_ref()),
+        ),
+        None => Ok(crate::proxy::http_client::get()),
+    }
+}
+
+/// Query the official Claude subscription quota through `client`, the route
+/// of the card whose login `access_token` is. `pool_account` is that card,
+/// when it is one; its reading goes to the pool too.
+async fn query_claude_quota(
+    client: &reqwest::Client,
+    access_token: &str,
+    pool_account: Option<&str>,
+) -> SubscriptionQuota {
     let resp = client
-        .get("https://api.anthropic.com/api/oauth/usage")
+        .get(CLAUDE_USAGE_URL)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("Accept", "application/json")
@@ -370,6 +405,12 @@ async fn query_claude_quota(access_token: &str) -> SubscriptionQuota {
             );
         }
     };
+    if let Some(provider_id) = pool_account {
+        take_pool_reading(
+            provider_id,
+            crate::proxy::quota_recheck::claude_usage_windows(&body),
+        );
+    }
 
     // Parse the known tier windows
     let mut tiers = Vec::new();
@@ -756,12 +797,17 @@ fn unix_ts_to_iso(ts: i64) -> Option<String> {
     chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.to_rfc3339())
 }
 
-/// Query the official Codex subscription quota
-async fn query_codex_quota(access_token: &str, account_id: Option<&str>) -> SubscriptionQuota {
-    let client = crate::proxy::http_client::get();
-
+/// Query the official Codex subscription quota through `client`, the route
+/// of the card whose login `access_token` is. `pool_account` is that card,
+/// when it is one; its reading goes to the pool too.
+async fn query_codex_quota(
+    client: &reqwest::Client,
+    access_token: &str,
+    account_id: Option<&str>,
+    pool_account: Option<&str>,
+) -> SubscriptionQuota {
     let mut req = client
-        .get("https://chatgpt.com/backend-api/wham/usage")
+        .get(CODEX_USAGE_URL)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("User-Agent", "codex-cli")
         .header("Accept", "application/json");
@@ -800,7 +846,23 @@ async fn query_codex_quota(access_token: &str, account_id: Option<&str>) -> Subs
         );
     }
 
-    let body: CodexUsageResponse = match resp.json().await {
+    let body: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return SubscriptionQuota::error(
+                "codex",
+                CredentialStatus::Valid,
+                format!("Failed to parse API response: {e}"),
+            );
+        }
+    };
+    if let Some(provider_id) = pool_account {
+        take_pool_reading(
+            provider_id,
+            crate::proxy::quota_recheck::codex_usage_windows(&body),
+        );
+    }
+    let body: CodexUsageResponse = match serde_json::from_value(body) {
         Ok(v) => v,
         Err(e) => {
             return SubscriptionQuota::error(
@@ -1309,10 +1371,15 @@ async fn query_gemini_quota(access_token: &str) -> SubscriptionQuota {
 
 // ── Entry point ───────────────────────────────────────────
 
-/// Query the official subscription quota of a CLI tool
-async fn get_subscription_quota_uncached(tool: &str) -> Result<SubscriptionQuota, String> {
+/// Query the official subscription quota of a CLI tool's live login, through
+/// the route of `card` when the login is that card's.
+async fn get_subscription_quota_uncached(
+    tool: &str,
+    card: Option<&crate::provider::Provider>,
+) -> Result<SubscriptionQuota, String> {
     match tool {
         "claude" => {
+            let client = card_client(card)?;
             let (token, status, message) = read_claude_credentials();
 
             match status {
@@ -1326,7 +1393,7 @@ async fn get_subscription_quota_uncached(tool: &str) -> Result<SubscriptionQuota
                 CredentialStatus::Expired => {
                     // Call the API even if expired (the token may still work)
                     if let Some(token) = token {
-                        let result = query_claude_quota(&token).await;
+                        let result = query_claude_quota(&client, &token, None).await;
                         if result.success {
                             return Ok(result);
                         }
@@ -1339,11 +1406,16 @@ async fn get_subscription_quota_uncached(tool: &str) -> Result<SubscriptionQuota
                 }
                 CredentialStatus::Valid => {
                     let token = token.expect("token must be Some when status is Valid");
-                    Ok(query_claude_quota(&token).await)
+                    Ok(query_claude_quota(&client, &token, None).await)
                 }
             }
         }
-        "codex" => Ok(codex_quota_from_credentials(read_codex_credentials()).await),
+        "codex" => {
+            Ok(
+                codex_quota_from_credentials(&card_client(card)?, read_codex_credentials(), None)
+                    .await,
+            )
+        }
         "gemini" => {
             let (token, refresh_token, status, message) = read_gemini_credentials();
 
@@ -1387,7 +1459,11 @@ async fn get_subscription_quota_uncached(tool: &str) -> Result<SubscriptionQuota
 
 /// Turns parsed Codex credentials into a quota reading, shared by the live
 /// `~/.codex/auth.json` path and the per-provider stored-`auth` path.
-async fn codex_quota_from_credentials(creds: CodexCredentials) -> SubscriptionQuota {
+async fn codex_quota_from_credentials(
+    client: &reqwest::Client,
+    creds: CodexCredentials,
+    pool_account: Option<&str>,
+) -> SubscriptionQuota {
     let (token, account_id, status, message) = creds;
     match status {
         CredentialStatus::NotFound => SubscriptionQuota::not_found("codex"),
@@ -1400,7 +1476,8 @@ async fn codex_quota_from_credentials(creds: CodexCredentials) -> SubscriptionQu
         CredentialStatus::Expired => {
             // Call the API even if it may have expired
             if let Some(token) = token {
-                let result = query_codex_quota(&token, account_id.as_deref()).await;
+                let result =
+                    query_codex_quota(client, &token, account_id.as_deref(), pool_account).await;
                 if result.success {
                     return result;
                 }
@@ -1413,7 +1490,7 @@ async fn codex_quota_from_credentials(creds: CodexCredentials) -> SubscriptionQu
         }
         CredentialStatus::Valid => {
             let token = token.expect("token must be Some when status is Valid");
-            query_codex_quota(&token, account_id.as_deref()).await
+            query_codex_quota(client, &token, account_id.as_deref(), pool_account).await
         }
     }
 }
@@ -1444,7 +1521,13 @@ async fn get_codex_quota_for_provider_uncached(
         return Ok(SubscriptionQuota::signed_out("codex"));
     }
     let content = serde_json::to_string(auth).map_err(|e| e.to_string())?;
-    let quota = codex_quota_from_credentials(parse_codex_credentials_json(&content)).await;
+    let client = card_client(Some(&provider))?;
+    let quota = codex_quota_from_credentials(
+        &client,
+        parse_codex_credentials_json(&content),
+        Some(provider_id),
+    )
+    .await;
     if quota.success || !matches!(quota.credential_status, CredentialStatus::Expired) {
         return Ok(quota);
     }
@@ -1456,7 +1539,13 @@ async fn get_codex_quota_for_provider_uncached(
         return Ok(SubscriptionQuota::signed_out("codex"));
     }
     match renewed {
-        Ok(creds) => Ok(query_codex_quota(&creds.access_token, creds.account_id.as_deref()).await),
+        Ok(creds) => Ok(query_codex_quota(
+            &client,
+            &creds.access_token,
+            creds.account_id.as_deref(),
+            Some(provider_id),
+        )
+        .await),
         Err(_) => Ok(quota),
     }
 }
@@ -1487,10 +1576,11 @@ async fn get_claude_quota_for_provider_uncached(
             .as_ref()
             .is_some_and(|m| m.captured_claude_account.is_some());
         if !captured {
-            return live_quota_unless_another_account(state, provider_id).await;
+            return live_quota_unless_another_account(state, provider).await;
         }
     }
-    let quota = read_claude_snapshot_quota(provider_id).await?;
+    let client = card_client(provider.as_ref())?;
+    let quota = read_claude_snapshot_quota(&client, provider_id).await?;
     if quota.success || !matches!(quota.credential_status, CredentialStatus::Expired) {
         return Ok(quota);
     }
@@ -1503,7 +1593,7 @@ async fn get_claude_quota_for_provider_uncached(
         return Ok(SubscriptionQuota::signed_out("claude"));
     }
     match renewed {
-        Ok(token) => Ok(query_claude_quota(&token).await),
+        Ok(token) => Ok(query_claude_quota(&client, &token, Some(provider_id)).await),
         Err(_) => Ok(quota),
     }
 }
@@ -1513,8 +1603,9 @@ async fn get_claude_quota_for_provider_uncached(
 /// this card's.
 async fn live_quota_unless_another_account(
     state: &crate::store::AppState,
-    provider_id: &str,
+    card: &crate::provider::Provider,
 ) -> Result<SubscriptionQuota, String> {
+    let provider_id = card.id.as_str();
     let Some(live_uuid) = crate::services::claude_account::live_account_uuid() else {
         return Ok(SubscriptionQuota::not_found("claude"));
     };
@@ -1533,11 +1624,14 @@ async fn live_quota_unless_another_account(
     if held_by_another {
         return Ok(SubscriptionQuota::not_found("claude"));
     }
-    get_subscription_quota_uncached("claude").await
+    get_subscription_quota_uncached("claude", Some(card)).await
 }
 
 /// The captured snapshot's usage, as read from its stored access token.
-async fn read_claude_snapshot_quota(provider_id: &str) -> Result<SubscriptionQuota, String> {
+async fn read_claude_snapshot_quota(
+    client: &reqwest::Client,
+    provider_id: &str,
+) -> Result<SubscriptionQuota, String> {
     let cred_path = crate::services::claude_account::paths::snapshot_credentials_path(provider_id);
 
     if !cred_path.exists() {
@@ -1567,7 +1661,7 @@ async fn read_claude_snapshot_quota(provider_id: &str) -> Result<SubscriptionQuo
         )),
         CredentialStatus::Expired => {
             if let Some(token) = token {
-                let result = query_claude_quota(&token).await;
+                let result = query_claude_quota(client, &token, Some(provider_id)).await;
                 if result.success {
                     return Ok(result);
                 }
@@ -1580,7 +1674,7 @@ async fn read_claude_snapshot_quota(provider_id: &str) -> Result<SubscriptionQuo
         }
         CredentialStatus::Valid => {
             let token = token.expect("token must be Some when status is Valid");
-            Ok(query_claude_quota(&token).await)
+            Ok(query_claude_quota(client, &token, Some(provider_id)).await)
         }
     }
 }
@@ -1642,7 +1736,7 @@ pub async fn get_subscription_quota(tool: &str) -> Result<SubscriptionQuota, Str
     };
     with_last_good(
         format!("{tool}:live:{login:x}"),
-        get_subscription_quota_uncached(tool),
+        get_subscription_quota_uncached(tool, None),
     )
     .await
 }
@@ -1743,6 +1837,41 @@ mod last_good_tests {
         .unwrap();
         assert!(!got.success);
         assert!(matches!(got.credential_status, CredentialStatus::SignedOut));
+    }
+
+    #[test]
+    fn the_pool_takes_the_fresh_week_the_usage_call_reads() {
+        use crate::proxy::account_pool::{is_spent, record_windows, QuotaWindow};
+        let now = chrono::Utc::now().timestamp();
+        let id = "usage-call-fresh-week";
+        record_windows(
+            id,
+            None,
+            vec![QuotaWindow {
+                limit_name: None,
+                window_minutes: 10080,
+                used_percent: 99.0,
+                reset_at: Some(now + 2 * 86_400),
+            }],
+        );
+        assert!(is_spent(id, None, 99, now));
+        let body = serde_json::json!({
+            "plan_type": "pro",
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {
+                    "used_percent": 0,
+                    "limit_window_seconds": 604800,
+                    "reset_after_seconds": 604800,
+                    "reset_at": now + 7 * 86_400
+                },
+                "secondary_window": null
+            },
+            "additional_rate_limits": null
+        });
+        take_pool_reading(id, crate::proxy::quota_recheck::codex_usage_windows(&body));
+        assert!(!is_spent(id, None, 99, now));
     }
 
     #[tokio::test]

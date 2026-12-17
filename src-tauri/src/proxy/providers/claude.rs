@@ -262,7 +262,7 @@ impl ProviderAdapter for ClaudeAdapter {
 
     fn extract_base_url(&self, provider: &Provider) -> Result<String, ProxyError> {
         if Self::serves_captured_login(provider) {
-            return Ok(crate::proxy::claude_pool::ANTHROPIC_BASE_URL.to_string());
+            return Ok(crate::proxy::claude_pool::api_base_url());
         }
 
         // 1. From env

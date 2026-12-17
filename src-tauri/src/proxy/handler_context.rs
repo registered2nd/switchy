@@ -63,6 +63,9 @@ pub struct RequestContext {
     pub optimizer_config: OptimizerConfig,
     /// Copilot optimizer configuration
     pub copilot_optimizer_config: CopilotOptimizerConfig,
+    /// Served by one card alone, at its address or by its key: the app stays
+    /// on its own account.
+    pub pinned: bool,
 }
 
 impl RequestContext {
@@ -72,6 +75,7 @@ impl RequestContext {
     /// * `state` - proxy server state
     /// * `body` - request body JSON
     /// * `headers` - request headers (used to extract the session ID)
+    /// * `extensions` - request extensions (a `PinnedCard` serves it alone)
     /// * `app_type` - app type
     /// * `tag` - log tag
     /// * `app_type_str` - app type string
@@ -82,6 +86,7 @@ impl RequestContext {
         state: &ProxyState,
         body: &serde_json::Value,
         headers: &HeaderMap,
+        extensions: &http::Extensions,
         app_type: AppType,
         tag: &'static str,
         app_type_str: &'static str,
@@ -124,20 +129,40 @@ impl RequestContext {
 
         // Select providers with the shared ProviderRouter (circuit breaker state persists across requests)
         // Note: called only once here and passed to the forwarder, so HalfOpen slots are not consumed twice
-        let providers = state
-            .provider_router
-            .select_providers(
-                app_type_str,
-                Some(request_model.as_str()).filter(|m| *m != "unknown"),
-            )
-            .await
-            .map_err(|e| match e {
-                crate::error::AppError::AllProvidersCircuitOpen => {
-                    ProxyError::AllProvidersCircuitOpen
-                }
-                crate::error::AppError::NoProvidersConfigured => ProxyError::NoProvidersConfigured,
-                _ => ProxyError::DatabaseError(e.to_string()),
-            })?;
+        // Accounts at their switch-away limit are left out; with none below it, Switchy answers 429.
+        let model = Some(request_model.as_str()).filter(|m| *m != "unknown");
+        let pinned = extensions
+            .get::<crate::proxy::credential_route::PinnedCard>()
+            .filter(|pin| pin.app == app_type_str);
+        let providers = if let Some(pin) = pinned {
+            let card = state
+                .db
+                .get_provider_by_id(&pin.id, app_type_str)
+                .map_err(|e| ProxyError::DatabaseError(e.to_string()))?
+                .ok_or_else(|| {
+                    ProxyError::InvalidRequest(format!("Switchy has no {tag} card {}", pin.id))
+                })?;
+            vec![card]
+        } else {
+            state
+                .provider_router
+                .select_for_request(app_type_str, model)
+                .await
+                .map_err(|e| match e {
+                    crate::error::AppError::AllProvidersCircuitOpen => {
+                        ProxyError::AllProvidersCircuitOpen
+                    }
+                    crate::error::AppError::NoProvidersConfigured => {
+                        ProxyError::NoProvidersConfigured
+                    }
+                    crate::error::AppError::PoolAtLimit { retry_at } => ProxyError::PoolAtLimit {
+                        app: app_type_str,
+                        model: model.map(str::to_string),
+                        retry_at,
+                    },
+                    _ => ProxyError::DatabaseError(e.to_string()),
+                })?
+        };
 
         let provider = providers
             .first()
@@ -167,6 +192,7 @@ impl RequestContext {
             rectifier_config,
             optimizer_config,
             copilot_optimizer_config,
+            pinned: pinned.is_some(),
         })
     }
 
@@ -230,6 +256,7 @@ impl RequestContext {
             self.optimizer_config.clone(),
             self.copilot_optimizer_config.clone(),
         )
+        .pinned(self.pinned)
     }
 
     /// Provider list (for failover)

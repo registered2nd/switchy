@@ -41,6 +41,14 @@ pub async fn save_settings(settings: crate::settings::AppSettings) -> Result<boo
     Ok(true)
 }
 
+/// Sets the command a login alert runs (program, then its arguments; the
+/// alert's line is appended). An empty list turns alerts back to the log.
+#[tauri::command]
+pub async fn set_login_alert_command(command: Vec<String>) -> Result<bool, String> {
+    crate::settings::set_login_alert_command(command).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// Restart the app (used after app_config_dir changes)
 #[tauri::command]
 pub async fn restart_app(app: AppHandle) -> Result<bool, String> {

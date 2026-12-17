@@ -44,6 +44,7 @@ pub mod fo {
     pub const LIVE_BACKUP_ERROR: &str = "FO-003";
     pub const ALL_CIRCUIT_OPEN: &str = "FO-004";
     pub const NO_PROVIDERS: &str = "FO-005";
+    pub const POOL_AT_LIMIT: &str = "FO-006";
 }
 
 /// Response handling log codes

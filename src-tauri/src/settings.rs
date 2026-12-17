@@ -184,6 +184,13 @@ pub struct AppSettings {
     /// - Linux: "gnome-terminal" | "konsole" | "xfce4-terminal" | "alacritty" | "kitty" | "ghostty"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_terminal: Option<String>,
+
+    // ===== Login alerts =====
+    /// A command (program, then its arguments) run when a pooled account's
+    /// login needs a new sign-in or will lapse within a day; the alert's one
+    /// line is appended as its last argument. Empty: alerts are only logged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_alert_command: Vec<String>,
 }
 
 fn default_show_in_tray() -> bool {
@@ -230,6 +237,7 @@ impl Default for AppSettings {
             backup_interval_hours: None,
             backup_retain_count: None,
             preferred_terminal: None,
+            login_alert_command: Vec::new(),
         }
     }
 }
@@ -485,6 +493,25 @@ pub fn reload_settings() -> Result<(), AppError> {
     });
     *guard = fresh_settings;
     Ok(())
+}
+
+/// The command a login alert runs, its line appended; empty when none is set.
+pub fn get_login_alert_command() -> Vec<String> {
+    settings_store()
+        .read()
+        .map(|s| s.login_alert_command.clone())
+        .unwrap_or_default()
+}
+
+/// Sets the command a login alert runs. Empty entries are dropped; an empty
+/// command turns alerts back to the log alone.
+pub fn set_login_alert_command(command: Vec<String>) -> Result<(), AppError> {
+    let command: Vec<String> = command
+        .into_iter()
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect();
+    mutate_settings(|s| s.login_alert_command = command)
 }
 
 pub fn get_claude_override_dir() -> Option<PathBuf> {

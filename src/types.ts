@@ -290,6 +290,8 @@ export interface Settings {
   preferredTerminal?: string;
   // Show Claude Code and Codex CLI sign-in links without opening a browser
   manualSignIn?: boolean;
+  // Command run with a login alert's line appended (set_login_alert_command)
+  loginAlertCommand?: string[];
 }
 
 // MCP server connection parameters (loose: extra fields allowed)

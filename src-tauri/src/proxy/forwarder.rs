@@ -4,6 +4,7 @@
 
 use super::hyper_client::ProxyResponse;
 use super::{
+    account_pool::is_pooled_account,
     body_filter::filter_private_params_with_whitelist,
     error::*,
     failover_switch::FailoverSwitchManager,
@@ -57,6 +58,9 @@ pub struct RequestForwarder {
     copilot_optimizer_config: CopilotOptimizerConfig,
     /// Non-streaming request timeout (seconds)
     non_streaming_timeout: std::time::Duration,
+    /// Served by one card alone (its address, or its key): the app stays on
+    /// its own account and its saved login and shown target are left alone.
+    pinned: bool,
 }
 
 impl RequestForwarder {
@@ -86,7 +90,14 @@ impl RequestForwarder {
             optimizer_config,
             copilot_optimizer_config,
             non_streaming_timeout: std::time::Duration::from_secs(non_streaming_timeout),
+            pinned: false,
         }
+    }
+
+    /// Marks the request as served by its one card alone.
+    pub fn pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
     }
 
     /// Forwards a request (with failover)
@@ -125,35 +136,78 @@ impl RequestForwarder {
         let mut passed_over: Option<(SwitchReason, String)> = None;
         // Set when the app's own account failed for something that says
         // nothing about it: the next account serves this request and the app
-        // stays where it is.
-        let mut app_stays = false;
-        if !self.current_provider_id_at_start.is_empty()
+        // stays where it is. A request served by one card alone starts so.
+        let mut app_stays = self.pinned;
+        if !self.pinned
+            && !self.current_provider_id_at_start.is_empty()
             && providers.first().map(|p| p.id.as_str())
                 != Some(self.current_provider_id_at_start.as_str())
         {
+            let model = body.get("model").and_then(Value::as_str);
+            let threshold = self
+                .router
+                .db()
+                .get_account_pool_config()
+                .unwrap_or_default()
+                .threshold_percent;
+            // The current provider is not in the list when the pool left it
+            // out at its limit, or its circuit is open.
+            let left_at_limit = || {
+                self.router
+                    .db()
+                    .get_provider_by_id(&self.current_provider_id_at_start, app_type_str)
+                    .ok()
+                    .flatten()
+                    .filter(|p| {
+                        super::account_pool::is_spent(
+                            &p.id,
+                            model,
+                            super::account_pool::threshold_for(p, threshold),
+                            chrono::Utc::now().timestamp(),
+                        )
+                    })
+            };
             passed_over = Some(
-                if let Some(current) = providers
+                match providers
                     .iter()
                     .find(|p| p.id == self.current_provider_id_at_start)
+                    .cloned()
+                    .or_else(left_at_limit)
                 {
-                    let threshold = self
-                        .router
-                        .db()
-                        .get_account_pool_config()
-                        .unwrap_or_default()
-                        .threshold_percent;
-                    super::account_pool::rotation_reason(
-                        current,
-                        body.get("model").and_then(Value::as_str),
-                        threshold,
-                    )
-                } else {
-                    (
+                    Some(current) if super::claude_pool::login_lapsed(&current) => (
+                        SwitchReason::SignedOut,
+                        super::claude_pool::lapse_reason(&current),
+                    ),
+                    Some(current) => {
+                        super::account_pool::rotation_reason(&current, model, threshold)
+                    }
+                    None => (
                         SwitchReason::Rotation,
                         "Taken out of rotation after repeated failures".to_string(),
-                    )
+                    ),
                 },
             );
+            // Out of this request's model alone, the app's account still
+            // serves every other model: the request moves, the app stays.
+            let current = self
+                .router
+                .db()
+                .get_provider_by_id(&self.current_provider_id_at_start, app_type_str)
+                .ok()
+                .flatten();
+            if let Some(current) = current {
+                if self
+                    .out_of_the_model_alone(app_type_str, &current, &body)
+                    .await
+                {
+                    log::info!(
+                        "[{app_type_str}] provider={} is at its limit for {} alone; another account serves this request and the app stays on it",
+                        current.id,
+                        model.unwrap_or("this model")
+                    );
+                    app_stays = true;
+                }
+            }
         }
 
         // Rectifier retry flags: rectification fires at most once
@@ -204,6 +258,19 @@ impl RequestForwarder {
                 };
 
             attempted_providers += 1;
+
+            if !app_stays
+                && self
+                    .relay_serves_for_the_model_alone(app_type_str, provider, &body)
+                    .await
+            {
+                log::info!(
+                    "[{app_type_str}] provider={} serves this request because every subscription account is at its limit for its model; the app stays on provider={}",
+                    provider.id,
+                    self.current_provider_id_at_start
+                );
+                app_stays = true;
+            }
 
             // Update the current provider in the status
             {
@@ -262,7 +329,7 @@ impl RequestForwarder {
                         .await;
 
                     // Update the provider used by this app type
-                    {
+                    if !self.pinned {
                         let mut current_providers = self.current_providers.write().await;
                         current_providers.insert(
                             app_type_str.to_string(),
@@ -398,7 +465,7 @@ impl RequestForwarder {
                                             .await;
 
                                         // Update the provider used by this app type
-                                        {
+                                        if !self.pinned {
                                             let mut current_providers =
                                                 self.current_providers.write().await;
                                             current_providers.insert(
@@ -602,7 +669,7 @@ impl RequestForwarder {
                                         )
                                         .await;
 
-                                    {
+                                    if !self.pinned {
                                         let mut current_providers =
                                             self.current_providers.write().await;
                                         current_providers.insert(
@@ -769,7 +836,13 @@ impl RequestForwarder {
                             );
                             log::warn!("[{app_type_str}] [{log_code}] {log_message}");
 
-                            let moves_app = moves_the_app(provider, &e);
+                            // A refusal that leaves the account at its limit
+                            // for this request's model alone says nothing
+                            // about its other models.
+                            let out_of_the_model = self
+                                .out_of_the_model_alone(app_type_str, provider, &body)
+                                .await;
+                            let moves_app = moves_the_app(provider, &e) && !out_of_the_model;
                             if moves_app && is_pooled_account(provider) {
                                 super::account_pool::note_passed_over(&provider.id);
                             }
@@ -781,8 +854,13 @@ impl RequestForwarder {
                                     passed_over = Some(switch_reason_for(provider, &e));
                                 } else {
                                     log::info!(
-                                        "[{app_type_str}] provider={} failed this request for something not about the account; the next account serves it and the app stays on provider={}",
+                                        "[{app_type_str}] provider={} failed this request for {}; the next account serves it and the app stays on provider={}",
                                         provider.id,
+                                        if out_of_the_model {
+                                            "a limit of its model alone"
+                                        } else {
+                                            "something not about the account"
+                                        },
                                         provider.id
                                     );
                                     app_stays = true;
@@ -862,7 +940,8 @@ impl RequestForwarder {
     ///
     /// A ChatGPT-login Codex account gets one more try after a 401, with its
     /// login refreshed first; a usage-limit refusal is noted so the account is
-    /// passed over until it resets.
+    /// passed over until it resets. A Claude card refused for its balance is
+    /// held at its limit until its balance is back.
     async fn forward(
         &self,
         provider: &Provider,
@@ -881,11 +960,8 @@ impl RequestForwarder {
             adapter.name() == "Codex" && super::codex_pool::is_chatgpt_provider(provider);
         let pooled_claude = adapter.name() == "Claude"
             && super::providers::ClaudeAdapter::serves_captured_login(provider);
-        if !pooled_codex && !pooled_claude {
-            return first;
-        }
         let result = match first {
-            Err(ProxyError::UpstreamError { status: 401, .. }) => {
+            Err(ProxyError::UpstreamError { status: 401, .. }) if pooled_codex || pooled_claude => {
                 log::info!(
                     "[{}] provider={} answered 401; refreshing its login and retrying once",
                     adapter.name(),
@@ -896,15 +972,74 @@ impl RequestForwarder {
             }
             other => other,
         };
+        if adapter.name() == "Claude" {
+            note_balance(provider, &result);
+        }
         if pooled_codex {
             if let Err(ProxyError::UpstreamError { status, body }) = &result {
                 super::codex_pool::record_limit_refusal(&provider.id, *status, body.as_deref());
             }
         }
-        if result.is_err() {
+        if (pooled_codex || pooled_claude) && result.is_err() {
             self.announce_if_signed_out(provider, pooled_codex);
         }
         result
+    }
+
+    /// Whether `provider` is at its limit for this request's model alone while
+    /// the pool rotates the app's accounts: another account serves the
+    /// request, and the app does not move for it.
+    async fn out_of_the_model_alone(
+        &self,
+        app_type: &str,
+        provider: &Provider,
+        body: &Value,
+    ) -> bool {
+        let Some(threshold) = self.router.rotating_threshold(app_type).await else {
+            return false;
+        };
+        super::account_pool::at_limit_for_the_model_alone(
+            provider,
+            body.get("model").and_then(Value::as_str),
+            threshold,
+            chrono::Utc::now().timestamp(),
+        )
+    }
+
+    /// Whether `provider`, a relay or API-key card about to serve this request
+    /// in place of the subscription account the app is on, serves it only
+    /// because every subscription account is at its limit for the request's
+    /// model, while the pool rotates the app's accounts and one of them is
+    /// still below its limit for other models. The request moves and the app
+    /// stays on its account: moved, it would come back on the next request for
+    /// another model.
+    async fn relay_serves_for_the_model_alone(
+        &self,
+        app_type: &str,
+        provider: &Provider,
+        body: &Value,
+    ) -> bool {
+        if provider.id == self.current_provider_id_at_start || is_pooled_account(provider) {
+            return false;
+        }
+        let Some(threshold) = self.router.rotating_threshold(app_type).await else {
+            return false;
+        };
+        let db = self.router.db();
+        let on_an_account = db
+            .get_provider_by_id(&self.current_provider_id_at_start, app_type)
+            .ok()
+            .flatten()
+            .is_some_and(|current| is_pooled_account(&current));
+        on_an_account
+            && db.get_failover_providers(app_type).is_ok_and(|pool| {
+                super::account_pool::spent_for_the_model_alone(
+                    &pool,
+                    body.get("model").and_then(Value::as_str),
+                    threshold,
+                    chrono::Utc::now().timestamp(),
+                )
+            })
     }
 
     /// Puts a ChatGPT-login Codex account's login into Codex's saved login
@@ -933,7 +1068,7 @@ impl RequestForwarder {
         let signed_out = if codex {
             super::codex_pool::needs_sign_in(provider)
         } else {
-            super::claude_pool::needs_sign_in(provider)
+            super::claude_pool::login_lapsed(provider)
         };
         if !signed_out {
             return;
@@ -1674,8 +1809,10 @@ impl RequestForwarder {
     }
 }
 
-/// Claude changes accounts only for exhausted quota. A connection, login,
-/// request or service error is returned from the account that was selected.
+/// Claude changes accounts only for exhausted quota, a balance used up, or a
+/// login that needs a new sign-in (refused or past its deadline). A
+/// connection, request or service error is returned from the account that
+/// was selected.
 fn categorize_proxy_error(
     app_type: &AppType,
     provider: &Provider,
@@ -1683,7 +1820,10 @@ fn categorize_proxy_error(
     error: &ProxyError,
 ) -> ErrorCategory {
     if matches!(app_type, AppType::Claude) {
-        return if is_claude_quota_refusal(provider, model, error) {
+        return if is_claude_quota_refusal(provider, model, error)
+            || is_balance_refusal(error)
+            || is_claude_lapsed_login(provider, error)
+        {
             ErrorCategory::Retryable
         } else {
             ErrorCategory::NonRetryable
@@ -1733,6 +1873,64 @@ fn is_claude_quota_refusal(provider: &Provider, model: Option<&str>, error: &Pro
                 || message.contains("usage limit")
                 || message.contains("quota")
         })
+}
+
+/// What a relay's refusal for a balance used up says, lowercased: KuaiAPI's
+/// two answers (403 `{"error":{"message":"insufficient
+/// balance","type":"billing_error"}}` and `{"code":"INSUFFICIENT_BALANCE"}`),
+/// Anthropic's `billing_error`, and new-api's (403 "用户额度不足"
+/// with what is left, `insufficient_user_quota`, and its pre-charge refusal
+/// "预扣费额度失败" when a request costs more than is left).
+const BALANCE_REFUSALS: &[&str] = &[
+    "billing_error",
+    "insufficient balance",
+    "insufficient_balance",
+    "insufficient account balance",
+    "insufficient_user_quota",
+    "额度不足",
+    "余额不足",
+    "预扣费额度失败",
+];
+
+/// A refusal because the balance behind the card's key is used up. Like
+/// exhausted quota, it moves the request, and the app, to the next account.
+fn is_balance_refusal(error: &ProxyError) -> bool {
+    let ProxyError::UpstreamError {
+        status: 402 | 403,
+        body: Some(body),
+    } = error
+    else {
+        return false;
+    };
+    let body = body.to_lowercase();
+    BALANCE_REFUSALS.iter().any(|said| body.contains(said))
+}
+
+/// Holds a Claude card refused for its balance at its limit, and reads the
+/// balance left then. Only a balance read ends the hold: a relay low on
+/// balance still serves small requests while it refuses larger ones, and
+/// requests sent before the refusal go on answering after it.
+fn note_balance(provider: &Provider, result: &Result<(ProxyResponse, Option<String>), ProxyError>) {
+    let Err(error) = result else {
+        return;
+    };
+    if is_balance_refusal(error)
+        && super::account_pool::record_out_of_balance(&provider.id, chrono::Utc::now().timestamp())
+    {
+        tokio::spawn(super::quota_recheck::read_balance_at_refusal(
+            provider.clone(),
+        ));
+    }
+}
+
+/// A Claude card's login failed and it needs a new sign-in: Anthropic refused
+/// its refresh token or the token is past its deadline. Like exhausted quota,
+/// that moves the request, and the app, to the next account.
+fn is_claude_lapsed_login(provider: &Provider, error: &ProxyError) -> bool {
+    matches!(
+        error,
+        ProxyError::AuthError(_) | ProxyError::UpstreamError { status: 401, .. }
+    ) && super::claude_pool::login_lapsed(provider)
 }
 
 /// A 429 refusing a ChatGPT-login Codex account because the backend is at
@@ -1826,13 +2024,6 @@ fn shares_pool_route(provider: &Provider) -> bool {
     !own_route && is_pooled_account(provider)
 }
 
-/// A subscription account served from its stored login (a ChatGPT login for
-/// Codex, a captured Claude login).
-fn is_pooled_account(provider: &Provider) -> bool {
-    super::codex_pool::is_chatgpt_provider(provider)
-        || super::claude_pool::is_oauth_provider(provider)
-}
-
 /// Whether a failed request moves the app off `provider` when the next
 /// account serves it. For a pooled account only a failure about the account
 /// does: its login, its quota, its server or its own route. A request
@@ -1852,11 +2043,12 @@ pub(super) fn moves_the_app(provider: &Provider, error: &ProxyError) -> bool {
 pub(super) fn switch_reason_for(provider: &Provider, error: &ProxyError) -> (SwitchReason, String) {
     let summary = summarize_proxy_error(error);
     let signed_out =
-        super::codex_pool::needs_sign_in(provider) || super::claude_pool::needs_sign_in(provider);
+        super::codex_pool::needs_sign_in(provider) || super::claude_pool::login_lapsed(provider);
     let reason = if signed_out {
         SwitchReason::SignedOut
-    } else if matches!(error, ProxyError::UpstreamError { status: 429, .. })
-        && !is_codex_capacity_refusal(provider, error)
+    } else if (matches!(error, ProxyError::UpstreamError { status: 429, .. })
+        && !is_codex_capacity_refusal(provider, error))
+        || is_balance_refusal(error)
     {
         SwitchReason::Limit
     } else {
@@ -2150,6 +2342,51 @@ mod tests {
         assert!(!is_claude_quota_refusal(&provider, None, &error));
     }
 
+    // A relay answering Claude's requests 403 "insufficient balance" used to
+    // keep Claude on it.
+    #[test]
+    fn a_relay_refusing_for_its_balance_moves_claude_on() {
+        let relay = test_provider(None, None);
+        for body in [
+            r#"{"error":{"message":"insufficient balance","type":"billing_error"},"type":"error"}"#,
+            r#"{"code":"INSUFFICIENT_BALANCE","message":"Insufficient account balance"}"#,
+            r#"{"error":{"type":"new_api_error","message":"用户额度不足, 剩余额度: ＄-0.054000 (request id: 20261118012500764116341jyQ8YL6A)"},"type":"error"}"#,
+            r#"{"error":{"type":"new_api_error","message":"预扣费额度失败, 用户剩余额度: ＄0.009620, 需要预扣费额度: ＄0.010422 (request id: 20261118064448377748985VtzpcHrM)"},"type":"error"}"#,
+        ] {
+            let error = ProxyError::UpstreamError {
+                status: 403,
+                body: Some(body.into()),
+            };
+            assert!(is_balance_refusal(&error), "{body}");
+            assert_eq!(
+                categorize_proxy_error(&AppType::Claude, &relay, None, &error),
+                ErrorCategory::Retryable,
+                "{body}"
+            );
+            assert_eq!(switch_reason_for(&relay, &error).0, SwitchReason::Limit);
+            assert!(moves_the_app(&relay, &error));
+        }
+        // Anthropic's other 403s stay on the account.
+        for body in [
+            r#"{"type":"error","error":{"type":"permission_error","message":"Your account can't receive replies from Claude right now."}}"#,
+            r#"{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}"#,
+        ] {
+            let error = ProxyError::UpstreamError {
+                status: 403,
+                body: Some(body.into()),
+            };
+            assert!(!is_balance_refusal(&error), "{body}");
+            assert_eq!(
+                categorize_proxy_error(&AppType::Claude, &relay, None, &error),
+                ErrorCategory::NonRetryable
+            );
+        }
+        assert!(!is_balance_refusal(&ProxyError::UpstreamError {
+            status: 400,
+            body: Some("insufficient balance".into()),
+        }));
+    }
+
     #[test]
     fn a_codex_capacity_refusal_goes_back_to_codex() {
         let mut account = test_provider(None, Some("official"));
@@ -2281,6 +2518,148 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A home folder of its own for the test, put back when it ends.
+    struct TestHome {
+        #[allow(dead_code)]
+        dir: tempfile::TempDir,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl TestHome {
+        fn new() -> Self {
+            let dir = tempfile::TempDir::new().expect("temp home");
+            let saved = ["HOME", "USERPROFILE", "SWITCHY_TEST_HOME"]
+                .into_iter()
+                .map(|key| {
+                    let old = std::env::var(key).ok();
+                    std::env::set_var(key, dir.path());
+                    (key, old)
+                })
+                .collect();
+            crate::settings::reload_settings().expect("reload settings");
+            Self { dir, saved }
+        }
+    }
+
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            for (key, old) in &self.saved {
+                match old {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = crate::settings::reload_settings();
+        }
+    }
+
+    // When Anthropic refused the selected card's renewal ("Refresh token
+    // expired"), every request failed on it. A login refused like that now
+    // hands the request to the next account, as exhausted quota does.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_claude_card_whose_login_anthropic_refuses_hands_the_request_to_the_next_account() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _home = TestHome::new();
+        let (token_url, refusals) =
+            super::super::claude_pool::tests::refusing_token_endpoint().await;
+        *super::super::claude_pool::TEST_TOKEN_ENDPOINT
+            .lock()
+            .unwrap() = Some(token_url);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let next_upstream = axum::Router::new().fallback(axum::routing::post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({ "id": "msg", "type": "message", "content": [] }))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let next_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, next_upstream).await.unwrap();
+        });
+
+        let db = Arc::new(crate::database::Database::memory().unwrap());
+        let mut pool = db.get_account_pool_config().unwrap();
+        pool.blocked_exit_countries.clear();
+        db.set_account_pool_config(&pool).unwrap();
+        let mut card = pooled_claude_account(false);
+        card.id = "refused-card".into();
+        let path = crate::services::claude_account::paths::snapshot_credentials_path(&card.id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({ "claudeAiOauth": {
+                "accessToken": "a-old",
+                "refreshToken": "r-expired",
+                "expiresAt": chrono::Utc::now().timestamp_millis() + 60_000,
+            } })
+            .to_string(),
+        )
+        .unwrap();
+        let next = Provider::with_id(
+            "next-account".into(),
+            "next".into(),
+            json!({ "env": { "ANTHROPIC_BASE_URL": next_url, "ANTHROPIC_AUTH_TOKEN": "test" } }),
+            None,
+        );
+        db.save_provider("claude", &card).unwrap();
+        db.save_provider("claude", &next).unwrap();
+        let forwarder = RequestForwarder::new(
+            Arc::new(ProviderRouter::new(db.clone())),
+            5,
+            Arc::new(RwLock::new(ProxyStatus::default())),
+            Arc::new(RwLock::new(std::collections::HashMap::new())),
+            Arc::new(FailoverSwitchManager::new(db)),
+            None,
+            "refused-card".into(),
+            5,
+            5,
+            RectifierConfig::default(),
+            OptimizerConfig::default(),
+            CopilotOptimizerConfig::default(),
+        );
+
+        let result = forwarder
+            .forward_with_retry(
+                &AppType::Claude,
+                "/v1/messages",
+                json!({ "model": "test-model", "messages": [{ "role": "user", "content": "test" }], "max_tokens": 1 }),
+                http::HeaderMap::new(),
+                http::Extensions::new(),
+                vec![card.clone(), next],
+            )
+            .await;
+        *super::super::claude_pool::TEST_TOKEN_ENDPOINT
+            .lock()
+            .unwrap() = None;
+        server.abort();
+
+        let served = result.ok().expect("the next account serves the request");
+        assert_eq!(served.provider.id, "next-account");
+        assert_eq!(refusals.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(super::super::claude_pool::login_lapsed(&card));
+        assert_eq!(
+            switch_reason_for(&card, &ProxyError::AuthError("refused".into())).0,
+            SwitchReason::SignedOut
+        );
+        // Another Claude error on a card whose login is fine still stays on it.
+        let fine = pooled_claude_account(false);
+        assert_eq!(
+            categorize_proxy_error(
+                &AppType::Claude,
+                &fine,
+                None,
+                &ProxyError::AuthError("needs sign-in".into())
+            ),
+            ErrorCategory::NonRetryable
+        );
     }
 
     fn test_provider(
