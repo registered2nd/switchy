@@ -74,7 +74,7 @@ pub(crate) fn login_refused(app_type: &str, provider: &Provider, refresh_token: 
 }
 
 /// A model request carried a key that matches no card and was refused: tell
-/// the token planner, once per key in a run. `masked` shows the key's ends.
+/// the login alert command, once per key in a run. `masked` shows the key's ends.
 pub(crate) fn credential_refused(app_label: &str, path: &str, masked: &str, key: &str) {
     if first_time(&format!("refused:{}", token_key(key))) {
         send(refused_line(app_label, path, masked, host().as_deref()));

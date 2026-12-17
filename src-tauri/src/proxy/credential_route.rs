@@ -15,7 +15,7 @@
 //!   card's own credential replaces whatever it carried, as before.
 //! - With a key: the key must be a card's. A card's key is served as that
 //!   card, as at its address; a key that matches no card is refused with an
-//!   error naming the rule, and the token planner is told.
+//!   error naming the rule, and the login alert command is told.
 
 use std::sync::Arc;
 
